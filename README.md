@@ -259,3 +259,10 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete Maker Console submission c
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Inspecting command & file-edit approvals
+
+On Stream Deck+, the panoramic approval touch strip adapts cleanly to each request type:
+
+- **Shell commands:** Renders 4 lines of `Menlo` monospace with operator-aware wrapping (`&&`, `||`, `|`, `;`, spaces, paths) and displays the justification separately in the footer. Turn Dial 2 to scroll long commands; Dial 1 moves between queued requests.
+- **File edits:** Compacts paths relative to the thread's worktree or project root (flagging out-of-root edits with an `OUTSIDE ROOT` badge), shows color-coded `+N -M` diff stats and scrollable unified diff previews for single-file edits, displays 2–4 files in a balanced single-column list (with `old → new` renames), and switches to a dense 2-column grid (8 files visible at once) for larger multi-file patches. Keypad-only decks show compacted `FILES` cards with `A`/`M`/`D`/`R` operation markers. Use **Open in T3** for additional context.
