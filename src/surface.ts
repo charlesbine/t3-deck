@@ -1,3 +1,4 @@
+import { formatEntryPathForWidth } from "./approval-format.js";
 import {
   chunkTextForKeyCards,
   renderApprovalPanoramicFrame,
@@ -51,9 +52,11 @@ import {
   type T3Store
 } from "./store.js";
 import type {
+  ApprovalFileOp,
   DeckOverlay,
   ModelSelection,
   NewThreadSettings,
+  PendingApprovalItem,
   ProviderApprovalDecision,
   ProviderInteractionMode,
   QuickPromptSettings,
@@ -281,6 +284,30 @@ function buildEnvChoices(store: T3Store): EnvChoice[] {
   return choices;
 }
 
+function opMarkerForKeyCard(op: ApprovalFileOp): string {
+  if (op === "add") return "A";
+  if (op === "delete") return "D";
+  if (op === "rename") return "R";
+  return "M";
+}
+
+function formatApprovalFilesForKeyCards(item: PendingApprovalItem, maxPathChars = 13): string[] {
+  const files = item.files ?? [];
+  const opts = {
+    worktreePath: item.worktreePath,
+    workspaceRoot: item.workspaceRoot
+  };
+  const lines = files.map((entry) => {
+    const fitted = formatEntryPathForWidth(entry, opts, maxPathChars);
+    const label = fitted.dir ? `${fitted.dir}${fitted.base}` : fitted.base;
+    return `${opMarkerForKeyCard(entry.op)} ${label}`;
+  });
+  if (item.filesOverflowCount && item.filesOverflowCount > 0) {
+    lines.push(`+${item.filesOverflowCount} more`);
+  }
+  return lines;
+}
+
 /**
  * Renders one bezel-safe, self-contained 144x144 card in Row 0 on keypad-only devices
  * with >= 3 rows (MK.2 5x3, XL 8x4). Never splits characters across physical keycap bezels!
@@ -351,8 +378,31 @@ function renderTopInfoRowKey(
         });
       }
 
-      // Middle cols (2 .. cmdStartCol + cmdSlots - 1): word-wrapped mono command chunks
+      // Middle cols (2 .. cmdStartCol + cmdSlots - 1): structured file list OR word-wrapped mono command chunks
       const cmdIdx = col - cmdStartCol;
+      if (item.requestKind === "file-change" && item.files && item.files.length > 0) {
+        const fileLines = formatApprovalFilesForKeyCards(item, 13);
+        const totalCards = Math.min(cmdSlots, Math.ceil(fileLines.length / 4));
+        const slice = fileLines.slice(cmdIdx * 4, cmdIdx * 4 + 4);
+        if (slice.length === 0) {
+          return emptyOverlayTile();
+        }
+        const diffFooter =
+          cmdIdx === 0 && (item.diffAdditions !== undefined || item.diffDeletions !== undefined)
+            ? `${item.diffAdditions !== undefined ? `+${item.diffAdditions}` : ""}${
+                item.diffAdditions !== undefined && item.diffDeletions !== undefined ? " " : ""
+              }${item.diffDeletions !== undefined ? `-${item.diffDeletions}` : ""}`
+            : undefined;
+        return renderInfoCardKey({
+          accent,
+          bgTop: "#111622",
+          topLabel: cmdIdx === 0 ? "FILES" : `FILES (${cmdIdx + 1}/${totalCards})`,
+          lines: slice,
+          footer: diffFooter,
+          mono: true
+        });
+      }
+
       const cmdText = item.prompt ? `$ ${item.prompt}` : item.reason ?? "Inspect in T3";
       const chunks = chunkTextForKeyCards(cmdText, 14, 4, cmdSlots);
       const lines = chunks[cmdIdx];
@@ -797,17 +847,26 @@ function renderCompactApprovalInfoCard(
   }
   const accent = item.dangerous ? "#F43F5E" : "#38BDF8";
   const bgTop = item.dangerous ? "#3B0A17" : "#0B243E";
-  const cmd = item.prompt ? `$ ${item.prompt}` : item.reason ?? item.threadTitle;
-  const lines = chunkTextForKeyCards(cmd, 14, 3, 1)[0] ?? [item.threadTitle];
+  const isFileList = item.requestKind === "file-change" && Boolean(item.files?.length);
+  const lines = isFileList
+    ? formatApprovalFilesForKeyCards(item, 13).slice(0, 3)
+    : (chunkTextForKeyCards(
+        item.prompt ? `$ ${item.prompt}` : item.reason ?? item.threadTitle,
+        14,
+        3,
+        1
+      )[0] ?? [item.threadTitle]);
   return renderInfoCardKey({
     accent,
     bgTop,
     topLabel: item.dangerous
       ? `⚠ DANGER ${index + 1}/${total}`
-      : `${index + 1}/${total} · ${(item.subagentTitle ?? item.projectName).toUpperCase()}`,
+      : isFileList
+        ? `FILES ${index + 1}/${total}`
+        : `${index + 1}/${total} · ${(item.subagentTitle ?? item.projectName).toUpperCase()}`,
     lines,
     footer: "TAP: OPEN T3",
-    mono: Boolean(item.prompt),
+    mono: isFileList || Boolean(item.prompt),
     glow: item.dangerous
   });
 }
@@ -820,7 +879,7 @@ function buildPlusXlRightStripPanel(store: T3Store, accent: string): string {
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const trunc = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif";
-  const MONO = "'SF Mono', Menlo, Monaco, monospace";
+  const MONO = "Menlo, Monaco, monospace";
   return `
     <text x="1632" y="42" font-family="${FONT}" font-size="16" font-weight="800" fill="${accent}" letter-spacing="0.8">FLEET QUEUE · ${esc(trunc(proj.toUpperCase(), 20))}</text>
     <text x="2370" y="42" text-anchor="end" font-family="${MONO}" font-size="15" font-weight="700" fill="#94A3B8">LIVE WALL ACTIVE</text>

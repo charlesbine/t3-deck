@@ -11,7 +11,8 @@ import streamDeck, {
   type KeyUpEvent,
   SingletonAction,
   type TouchTapEvent,
-  type WillAppearEvent
+  type WillAppearEvent,
+  type WillDisappearEvent
 } from "@elgato/streamdeck";
 import {
   renderApproveKey,
@@ -128,11 +129,17 @@ class LongPressTracker {
       this.timers.delete(actionId);
     }
   }
+
+  cancel(actionId: string): void {
+    this.clear(actionId);
+    this.firedLong.delete(actionId);
+  }
 }
 
 const store = new T3Store();
 const pressTracker = new LongPressTracker();
 const fetchingProjections = new Set<string>();
+const fetchingTurnItems = new Set<string>();
 
 const client = new T3Client(
   {
@@ -698,6 +705,25 @@ function syncBackgroundData(): void {
       });
   }
 
+  // 1b. Fetch full diff payload for pending file-change turn items (withheld on wire projections)
+  for (const { threadId, itemId } of store.getTurnItemsNeedingDetailFetch()) {
+    const key = `${threadId}::${itemId}`;
+    if (fetchingTurnItems.has(key)) continue;
+    fetchingTurnItems.add(key);
+    void client
+      .getTurnItem(threadId, itemId)
+      .then((item) => {
+        store.applyTurnItemDetail(threadId, item, itemId);
+      })
+      .catch((err) => {
+        store.applyTurnItemDetail(threadId, null, itemId);
+        streamDeck.logger.warn(`getTurnItem(${threadId}, ${itemId}) failed: ${String(err)}`);
+      })
+      .finally(() => {
+        fetchingTurnItems.delete(key);
+      });
+  }
+
   // 2. Keep live AI prompt suggestion subscribed for the focused thread
   const focusedId = store.getFocusedThread()?.id ?? null;
   client.watchPromptSuggestion(focusedId, (suggestion) => {
@@ -949,6 +975,10 @@ class NewThreadAction extends SingletonAction<NewThreadSettings> {
     if (ev.action.isKey()) return this.render(ev.action);
   }
 
+  override onWillDisappear(ev: WillDisappearEvent): void {
+    this.settingsByAction.delete(ev.action.id);
+  }
+
   override onDidReceiveSettings(ev: DidReceiveSettingsEvent<NewThreadSettings>): void {
     this.settingsByAction.set(ev.action.id, ev.payload.settings ?? {});
     if (ev.action.isKey()) void this.render(ev.action);
@@ -1030,6 +1060,10 @@ class QuickPromptAction extends SingletonAction<QuickPromptSettings> {
     this.settingsByAction.set(ev.action.id, ev.payload.settings ?? {});
     if (ev.action.isKey()) return this.renderKey(ev.action);
     if (ev.action.isDial()) return this.renderDial(ev.action);
+  }
+
+  override onWillDisappear(ev: WillDisappearEvent): void {
+    this.settingsByAction.delete(ev.action.id);
   }
 
   override onDidReceiveSettings(ev: DidReceiveSettingsEvent<QuickPromptSettings>): void {
@@ -1882,6 +1916,11 @@ class VoicePromptAction extends SingletonAction {
     if (ev.action.isDial()) return this.renderDial(ev.action);
   }
 
+  override onWillDisappear(ev: WillDisappearEvent): void {
+    this.activePtt.delete(ev.action.id);
+    this.settingsByAction.delete(ev.action.id);
+  }
+
   override onDidReceiveSettings(ev: DidReceiveSettingsEvent): void {
     this.settingsByAction.set(ev.action.id, (ev.payload.settings ?? {}) as VoicePromptSettings);
     if (ev.action.isKey()) void this.renderKey(ev.action);
@@ -2053,6 +2092,26 @@ store.subscribe(scheduleRender);
 // Periodic refresh for relative countdowns (snooze expiry, usage reset timers)
 const clockTimer = setInterval(scheduleRender, 30_000);
 clockTimer.unref();
+
+// Dismiss any active overlay on page/profile/folder transitions (e.g. swiping the Stream Deck+
+// touch strip) before action-level handlers run, and coalesce a full refresh once the burst of
+// willAppear/willDisappear events settles so visibleSlots and mixed pages never render out of sync.
+streamDeck.actions.onWillDisappear((ev) => {
+  pressTracker.cancel(ev.action.id);
+  const deviceId = ev.action.device?.id || "default";
+  const ov = store.getOverlay(deviceId);
+  if (ov.kind !== "none") {
+    if (ov.kind === "voice") {
+      voiceSessions.cancel(deviceId);
+    }
+    store.closeOverlay(deviceId);
+  }
+  scheduleRender();
+});
+
+streamDeck.actions.onWillAppear(() => {
+  scheduleRender();
+});
 
 for (const actionInstance of allRefreshers) {
   streamDeck.actions.registerAction(actionInstance);

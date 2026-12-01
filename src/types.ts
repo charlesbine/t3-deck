@@ -327,8 +327,34 @@ export interface ProjectionUserInputQuestion {
   allowCustomAnswer?: boolean;
 }
 
+export type ApprovalFileOp = "add" | "update" | "delete" | "rename" | "edit";
+
+export interface ApprovalFileEntry {
+  op: ApprovalFileOp;
+  path: string;
+  oldPath?: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface ApprovalDiffLine {
+  kind: "add" | "del" | "hunk" | "ctx";
+  text: string;
+}
+
 export interface ProjectionTurnItem {
   id: string;
+  providerTurnId?: string | null;
+  nativeItemRef?: { driver: string; nativeId: string } | null;
+  title?: string | null;
+  input?: string;
+  fileName?: string;
+  additions?: number;
+  deletions?: number;
+  diffStr?: string;
+  oldStr?: string;
+  newStr?: string;
+  changes?: { operation: string; path: string; oldPath?: string }[];
   nodeId?: string;
   type: string;
   requestId?: string;
@@ -366,10 +392,19 @@ export interface PendingApprovalItem {
   createdAt: string;
   threadTitle: string;
   projectName: string;
+  workspaceRoot?: string;
+  worktreePath?: string;
+  branch?: string;
   subagentTitle?: string;
   parentThreadTitle?: string;
   prompt?: string;
   reason?: string;
+  files?: ApprovalFileEntry[];
+  filesOverflowCount?: number;
+  diffAdditions?: number;
+  diffDeletions?: number;
+  diffPreviewLines?: ApprovalDiffLine[];
+  detailItemId?: string;
   appName?: string;
   fullAccessOverride?: string;
   options?: ProviderApprovalOption[];

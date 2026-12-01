@@ -20,6 +20,7 @@ import {
   type SurfaceDispatchCallbacks
 } from "./surface.js";
 import {
+  renderApprovalPanoramicFrame,
   renderThreadDialCanvas,
   renderUsageDialCanvas,
   renderVoiceDialCanvas,
@@ -1479,4 +1480,173 @@ test("Dial 1 peeking supports immediate returnToCurrentThread and idle auto-retu
   assert.equal(store.isPeekingAway(), false);
   await new Promise((r) => setTimeout(r, 55));
   assert.equal(store.getFocusedThread()?.id, "t-other");
+});
+
+test("approval displays the exact matching command and retains its justification", () => {
+  const store = new T3Store();
+  store.applyShellSnapshot([], [makeThread({ id: "cmd-thread" })], false);
+  const approval = {
+    id: "approval", type: "approval_request", requestId: "req", providerTurnId: "turn",
+    nativeItemRef: { driver: "codex", nativeId: "tool" }, prompt: "Clean build outputs"
+  };
+  const command = "rm -rf dist && printf '%s\\n' 'done'";
+  const request = {
+    id: "req", nodeId: "approval-node", kind: "command" as const, status: "pending" as const,
+    responseCapability: { type: "live" as const }, createdAt: "2026-12-01T00:00:00Z"
+  };
+  const matching = { id: "cmd", type: "command_execution", providerTurnId: "turn",
+    nativeItemRef: { driver: "codex", nativeId: "tool" }, input: command };
+  store.applyThreadProjection("cmd-thread", { runtimeRequests: [request], turnItems: [matching, approval] });
+  const item = store.getPendingApprovalQueue()[0]!;
+  assert.equal(item.prompt, command);
+  assert.equal(item.reason, approval.prompt);
+  assert.equal(item.dangerous, true);
+  const longItem = { ...item, prompt: command + "\n" + "echo middle\n".repeat(12) + "echo FINAL_COMMAND_LINE" };
+  assert.ok(!renderApprovalPanoramicFrame(longItem, 0, 1).inner.includes("FINAL_COMMAND_LINE"));
+  assert.ok(renderApprovalPanoramicFrame(longItem, 0, 1, 999).inner.includes("FINAL_COMMAND_LINE"));
+  for (const mismatch of [
+    { ...matching, providerTurnId: "older-turn" },
+    { ...matching, nativeItemRef: { driver: "codex", nativeId: "other-tool" } },
+    { ...matching, nativeItemRef: { driver: "claude", nativeId: "tool" } }
+  ]) {
+    store.applyThreadProjection("cmd-thread", { runtimeRequests: [request], turnItems: [mismatch, approval] });
+    assert.equal(store.getPendingApprovalQueue()[0]!.prompt, approval.prompt);
+  }
+});
+
+test("edit approvals list all matching files and renames without borrowing other edits", () => {
+  const store = new T3Store();
+  store.applyShellSnapshot([], [makeThread({ id: "edit-thread" })], false);
+  const approval = { id: "approval", type: "approval_request", requestId: "edit-req",
+    providerTurnId: "turn", nativeItemRef: { driver: "codex", nativeId: "patch" },
+    prompt: "Apply requested edits" };
+  const request = { id: "edit-req", nodeId: "approval-node", kind: "file-change" as const,
+    status: "pending" as const, responseCapability: { type: "live" as const },
+    createdAt: "2026-12-01T00:00:00Z" };
+  const edit = { id: "edit", type: "file_change", providerTurnId: "turn",
+    nativeItemRef: { driver: "codex", nativeId: "patch" }, fileName: "src/new.ts",
+    changes: [
+      { operation: "add", path: "src/new.ts" },
+      { operation: "update", path: "src/renamed.ts", oldPath: "src/old.ts" },
+      { operation: "delete", path: "src/unused.ts" },
+      ...Array.from({ length: 25 }, (_, i) => ({ operation: "update", path: `src/file-${i}.ts` }))
+    ] };
+  store.applyThreadProjection("edit-thread", { runtimeRequests: [request], turnItems: [edit, approval] });
+  const item = store.getPendingApprovalQueue()[0]!;
+  assert.equal(item.reason, approval.prompt);
+  assert.equal(item.prompt?.split("\n").length, 28);
+  assert.ok(item.prompt?.includes("update src/old.ts -> src/renamed.ts"));
+  assert.ok(item.prompt?.includes("delete src/unused.ts"));
+  assert.ok(renderApprovalPanoramicFrame(item, 0, 1, 999).inner.includes("src/file-24.ts"));
+  store.applyThreadProjection("edit-thread", { runtimeRequests: [request], turnItems: [{ ...edit, changes: [] }, approval] });
+  assert.equal(store.getPendingApprovalQueue()[0]!.prompt, "src/new.ts");
+  store.applyThreadProjection("edit-thread", { runtimeRequests: [request], turnItems: [{ ...edit, providerTurnId: "other" }, approval] });
+  assert.equal(store.getPendingApprovalQueue()[0]!.prompt, approval.prompt);
+});
+
+test("store hydrates withheld file-change diffs via getTurnItem, filters boilerplate reasons, clamps scroll, and renders keypad FILES cards", () => {
+  const store = new T3Store();
+  store.setConnection("connected");
+  const thread = makeThread({
+    id: "t-hydrate",
+    projectId: "p-ha",
+    title: "Update bridge config",
+    branch: "feat/bridge",
+    pendingRuntimeRequest: {
+      id: "req-fc",
+      kind: "file-change",
+      createdAt: "2026-12-01T10:00:00Z"
+    }
+  });
+  store.applyShellSnapshot(
+    [{ id: "p-ha", title: "ha", workspaceRoot: "/Users/charles/prog/ha" }],
+    [thread],
+    false
+  );
+
+  store.applyThreadProjection("t-hydrate", {
+    runtimeRequests: [
+      {
+        id: "req-fc",
+        nodeId: "n-fc",
+        kind: "file-change",
+        status: "pending",
+        responseCapability: { type: "live" },
+        createdAt: "2026-12-01T10:00:00Z"
+      }
+    ],
+    turnItems: [
+      {
+        id: "fc-item-1",
+        type: "file_change",
+        providerTurnId: "turn-1",
+        nativeItemRef: { driver: "claude", nativeId: "tool-1" },
+        fileName: "/Users/charles/prog/ha/src/bridge.py",
+        changes: [{ operation: "edit", path: "/Users/charles/prog/ha/src/bridge.py" }]
+      },
+      {
+        id: "appr-1",
+        type: "approval_request",
+        requestId: "req-fc",
+        requestKind: "file-change",
+        providerTurnId: "turn-1",
+        nativeItemRef: { driver: "claude", nativeId: "tool-1" },
+        prompt: "Changed files"
+      }
+    ]
+  });
+
+  // Boilerplate "Changed files" reason is filtered out and detail fetch is queued
+  const before = store.getPendingApprovalQueue()[0]!;
+  assert.equal(before.reason, undefined);
+  assert.equal(before.detailItemId, "fc-item-1");
+  assert.equal(before.workspaceRoot, "/Users/charles/prog/ha");
+  assert.deepEqual(store.getTurnItemsNeedingDetailFetch(), [
+    { threadId: "t-hydrate", itemId: "fc-item-1" }
+  ]);
+
+  // Hydrate full diff payload via applyTurnItemDetail
+  store.applyTurnItemDetail("t-hydrate", {
+    id: "fc-item-1",
+    type: "file_change",
+    fileName: "/Users/charles/prog/ha/src/bridge.py",
+    oldStr: "timeout = 5\nretries = 1\n",
+    newStr: "timeout = 15\nretries = 3\nbackoff = 0.5\nmax_wait = 30\nlog_level = 'info'\n"
+  });
+
+  const after = store.getPendingApprovalQueue()[0]!;
+  assert.equal(after.diffAdditions, 5);
+  assert.equal(after.diffDeletions, 2);
+  assert.ok((after.diffPreviewLines?.length ?? 0) >= 6);
+  assert.deepEqual(store.getTurnItemsNeedingDetailFetch(), []);
+
+  // scrollOverlay clamps cleanly to max scroll (diffPreviewLines.length - 3)
+  store.openApprovalOverlay("t-hydrate", 1);
+  store.scrollOverlay(100);
+  const ov = store.getOverlay();
+  assert.equal(ov.kind, "approval");
+  if (ov.kind === "approval") {
+    assert.equal(ov.scrollLine, (after.diffPreviewLines?.length ?? 3) - 3);
+  }
+  store.scrollOverlay(-100);
+  const ovZero = store.getOverlay();
+  if (ovZero.kind === "approval") {
+    assert.equal(ovZero.scrollLine, 0);
+  }
+
+  // Keypad info cards on MK.2 & Mini show FILES + compacted op markers instead of "$ /Users/..."
+  const mk2 = geometryFromDevice({ id: "dev-mk2-fc", type: 0, size: { columns: 5, rows: 3 } });
+  const mini = geometryFromDevice({ id: "dev-mini-fc", type: 1, size: { columns: 3, rows: 2 } });
+  store.openApprovalOverlay("t-hydrate", 1, mk2.deviceId);
+  store.openApprovalOverlay("t-hydrate", 1, mini.deviceId);
+
+  const mk2Deck = renderCompleteDeckSvgs(store, undefined, undefined, mk2);
+  assert.ok(mk2Deck.keys[2]!.includes("FILES"));
+  assert.ok(mk2Deck.keys[2]!.includes("M src/bridge.py"));
+  assert.ok(mk2Deck.keys[2]!.includes("+5 -2"));
+  assert.ok(!mk2Deck.keys[2]!.includes("$ /Users/"));
+
+  const miniDeck = renderCompleteDeckSvgs(store, undefined, undefined, mini);
+  assert.ok(miniDeck.keys[3]!.includes("FILES 1/1"));
+  assert.ok(miniDeck.keys[3]!.includes("M src/bridge.py"));
 });
