@@ -8,6 +8,7 @@ import type {
   ModelSelection,
   PeerLinkSummary,
   ProjectShell,
+  ProjectionTurnItem,
   PromptSuggestion,
   ProviderApprovalDecision,
   ProviderInteractionMode,
@@ -686,6 +687,14 @@ export class T3Client {
   async getThreadProjection(threadId: string): Promise<ThreadProjectionPayload> {
     const res = await this.callRpc("orchestration.getThreadProjection", { threadId });
     return (res ?? {}) as ThreadProjectionPayload;
+  }
+
+  async getTurnItem(threadId: string, itemId: string): Promise<ProjectionTurnItem | null> {
+    const res = (await this.callRpc("orchestration.getTurnItem", {
+      threadId,
+      itemId
+    })) as { item?: ProjectionTurnItem | null } | null;
+    return res?.item ?? null;
   }
 
   // ---- High-level T3 Code orchestration commands ----

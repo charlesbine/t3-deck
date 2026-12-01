@@ -1,4 +1,18 @@
 import {
+  COMMAND_BOX_COLS,
+  COMMAND_VISIBLE_LINES,
+  compactApprovalPath,
+  FILE_LIST_GRID_COLS,
+  FILE_LIST_GRID_ROWS,
+  FILE_LIST_SINGLE_COL_ROWS,
+  fitPathToBudget,
+  formatEntryPathForWidth,
+  isGenericFileChangeSummary,
+  middleTruncate,
+  SINGLE_DIFF_VISIBLE_LINES,
+  wrapShellCommand
+} from "./approval-format.js";
+import {
   classifyThread,
   formatResetCountdown,
   isApprovalRequest,
@@ -13,6 +27,7 @@ import {
   type ToastNotice
 } from "./store.js";
 import type {
+  ApprovalFileOp,
   FleetStats,
   ModelCatalogEntry,
   ModelCatalogScope,
@@ -28,7 +43,7 @@ import type {
 } from "./types.js";
 
 const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif";
-const MONO = "'SF Mono', Menlo, Monaco, monospace";
+const MONO = "Menlo, Monaco, monospace";
 
 export const CATEGORY_THEME: Record<
   ThreadCategory,
@@ -974,6 +989,125 @@ function wrapCodeLines(text: string, maxChars: number): string[] {
   return out.length > 0 ? out : [""];
 }
 
+const APPROVAL_OP_STYLE: Record<
+  ApprovalFileOp,
+  { short: string; full: string; bg: string; border: string; fg: string }
+> = {
+  add: { short: "A", full: "ADD", bg: "#064E3B", border: "#10B981", fg: "#34D399" },
+  update: { short: "M", full: "EDIT", bg: "#451A03", border: "#F59E0B", fg: "#FBBF24" },
+  edit: { short: "M", full: "EDIT", bg: "#451A03", border: "#F59E0B", fg: "#FBBF24" },
+  delete: { short: "D", full: "DEL", bg: "#4C0519", border: "#FB7185", fg: "#FDA4AF" },
+  rename: { short: "R", full: "MOVE", bg: "#0C4A6E", border: "#38BDF8", fg: "#7DD3FC" }
+};
+
+function renderDiffStatsRight(
+  rightX: number,
+  y: number,
+  fontSize: number,
+  additions?: number,
+  deletions?: number
+): { svg: string; widthPx: number } {
+  if (additions === undefined && deletions === undefined) {
+    return { svg: "", widthPx: 0 };
+  }
+  const showAdd = additions !== undefined && (additions > 0 || !deletions);
+  const showDel = deletions !== undefined && (deletions > 0 || !additions);
+  const addStr = showAdd ? `+${additions}` : "";
+  const delStr = showDel ? `-${deletions}` : "";
+  const charW = fontSize * 0.62;
+  const delW = delStr ? Math.ceil(delStr.length * charW) : 0;
+  const addW = addStr ? Math.ceil(addStr.length * charW) : 0;
+  const gap = addStr && delStr ? Math.round(fontSize * 0.45) : 0;
+  const parts: string[] = [];
+  if (delStr) {
+    parts.push(
+      `<text x="${rightX}" y="${y}" text-anchor="end" font-family="${MONO}" font-size="${fontSize}" font-weight="800" fill="#FB7185">${delStr}</text>`
+    );
+  }
+  if (addStr) {
+    const addX = delStr ? rightX - delW - gap : rightX;
+    parts.push(
+      `<text x="${addX}" y="${y}" text-anchor="end" font-family="${MONO}" font-size="${fontSize}" font-weight="800" fill="#34D399">${addStr}</text>`
+    );
+  }
+  return { svg: parts.join(""), widthPx: addW + delW + gap };
+}
+
+function wrapTitleWithEllipsis(text: string, maxChars: number, maxLines: number): string[] {
+  const words = text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  if (words.length === 0) return [""];
+
+  const lines: string[] = [];
+  let current = "";
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+      continue;
+    }
+    if (lines.length === maxLines - 1) {
+      const rest = current ? `${current} ${words.slice(i).join(" ")}` : words.slice(i).join(" ");
+      lines.push(truncate(rest, maxChars));
+      return lines;
+    }
+    if (!current) {
+      lines.push(truncate(word, maxChars));
+    } else {
+      lines.push(current);
+      current = word;
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(truncate(current, maxChars));
+  }
+  return lines;
+}
+
+function renderDirTspans(dir: string, outsideWorkspace: boolean): string {
+  if (!dir) return "";
+  if (outsideWorkspace) {
+    const upMatch = /^((?:\.\.\/)+)(.*)$/.exec(dir);
+    if (upMatch) {
+      const upPrefix = upMatch[1]!;
+      const rest = upMatch[2] ?? "";
+      return `<tspan font-weight="700" fill="#FBBF24">${escXml(upPrefix)}</tspan>${
+        rest ? `<tspan font-weight="600" fill="#94A3B8">${escXml(rest)}</tspan>` : ""
+      }`;
+    }
+  }
+  return `<tspan font-weight="600" fill="#94A3B8">${escXml(dir)}</tspan>`;
+}
+
+function renderTwoTonePathTspans(dir: string, base: string, outsideWorkspace: boolean): string {
+  return `${renderDirTspans(dir, outsideWorkspace)}<tspan font-weight="800" fill="#FFFFFF">${escXml(base)}</tspan>`;
+}
+
+function preserveLeadingSpaces(text: string): string {
+  return text.replace(/^ +/, (spaces) => "\u00A0".repeat(spaces.length));
+}
+
+function summarizeFileOps(files: NonNullable<PendingApprovalItem["files"]>, overflowCount: number): string {
+  let m = 0;
+  let a = 0;
+  let d = 0;
+  let r = 0;
+  for (const f of files) {
+    if (f.op === "add") a += 1;
+    else if (f.op === "delete") d += 1;
+    else if (f.op === "rename") r += 1;
+    else m += 1;
+  }
+  const totalFiles = files.length + Math.max(0, overflowCount);
+  const opParts: string[] = [];
+  if (m > 0) opParts.push(`${m}M`);
+  if (a > 0) opParts.push(`${a}A`);
+  if (d > 0) opParts.push(`${d}D`);
+  if (r > 0) opParts.push(`${r}R`);
+  const base = `${totalFiles} ${totalFiles === 1 ? "FILE" : "FILES"}`;
+  return opParts.length > 0 ? `${base} · ${opParts.join(" ")}` : base;
+}
+
 export function renderApprovalPanoramicFrame(
   item: PendingApprovalItem | null,
   index: number,
@@ -1013,90 +1147,610 @@ export function renderApprovalPanoramicFrame(
   const actorTitle = item.subagentTitle || item.threadTitle;
   const isSubagent = Boolean(item.subagentTitle);
   const posText = `${Math.max(1, index + 1)}/${Math.max(1, total)}`;
+  const pathOpts = {
+    worktreePath: item.worktreePath,
+    workspaceRoot: item.workspaceRoot
+  };
 
-  const commandPrefix =
-    item.requestKind === "command"
-      ? "$ "
-      : item.requestKind === "file-change"
-        ? "✎ "
-        : item.requestKind === "file-read"
-          ? "◉ "
-          : "▸ ";
+  const structuredFiles =
+    item.requestKind === "file-change" && item.files && item.files.length > 0 ? item.files : null;
+  const overflowCount = Math.max(0, item.filesOverflowCount ?? 0);
+  const totalFiles = structuredFiles ? structuredFiles.length + overflowCount : 0;
+  const anyOutsideWorkspace = structuredFiles
+    ? structuredFiles.some(
+        (f) =>
+          compactApprovalPath(f.path, pathOpts).outsideWorkspace ||
+          (f.oldPath ? compactApprovalPath(f.oldPath, pathOpts).outsideWorkspace : false)
+      )
+    : false;
+  const hasTotalDiffStats =
+    item.diffAdditions !== undefined || item.diffDeletions !== undefined;
 
-  const rawDetail = item.prompt?.trim()
-    ? `${commandPrefix}${item.prompt.trim()}`
-    : item.detailsLoaded
-      ? `${commandPrefix}${kindLabel} request (press OPEN IN T3 for full context)`
-      : "Loading command details from T3 Code…";
+  const meaningfulReason =
+    item.reason?.trim() &&
+    !(item.requestKind === "file-change" && isGenericFileChangeSummary(item.reason))
+      ? item.reason.trim()
+      : undefined;
 
-  const allLines = wrapCodeLines(rawDetail, 68);
-  const visibleCount = 3;
-  const maxScroll = Math.max(0, allLines.length - visibleCount);
-  const start = Math.min(Math.max(0, scrollLine), maxScroll);
-  const shown = allLines.slice(start, start + visibleCount);
-  const hasMore = allLines.length > visibleCount;
+  // ---- 1. Left Identity Panel (x = 20..392, divider at x = 400) ----
+  const posPillW = Math.max(58, Math.ceil(posText.length * 10.5 + 24));
+  const posPillX = 390 - posPillW;
 
-  const lineY = [64, 96, 128];
-  const codeLinesSvg = shown
-    .map(
-      (line, idx) =>
-        `<text x="468" y="${lineY[idx]}" font-family="${MONO}" font-size="22" font-weight="700" fill="${danger ? "#FFE4E6" : "#F8FAFC"}">${escXml(line)}</text>`
-    )
-    .join("");
+  // Status / summary pill row at y = 52..76
+  const statusPills: string[] = [];
+  let pillX = 20;
+  const pillGap = 7;
+  const pillRightLimit = 390;
 
-  const reasonText = item.reason?.trim()
-    ? truncate(item.reason.trim(), 74)
-    : item.responseCapability === "not_resumable"
-      ? "Provider process stopped — press OPEN IN T3 to restart"
-      : "Press CONFIRM above to approve · DENY to decline";
+  if (danger && item.dangerReason) {
+    const label = `⚠ ${truncate(item.dangerReason, 32)}`;
+    const w = Math.min(370, Math.max(120, Math.ceil(label.length * 7.4 + 24)));
+    statusPills.push(
+      `<rect x="${pillX}" y="52" width="${w}" height="24" rx="6" fill="#9F1239" stroke="#FB7185" stroke-width="1.2"/>
+       <text x="${pillX + w / 2}" y="68.5" text-anchor="middle" font-family="${FONT}" font-size="12.5" font-weight="800" fill="#FFE4E6">${escXml(label)}</text>`
+    );
+    pillX += w + pillGap;
+  } else {
+    if (isSubagent) {
+      const w = 90;
+      statusPills.push(
+        `<rect x="${pillX}" y="52" width="${w}" height="24" rx="6" fill="#1E1B4B" stroke="#818CF8" stroke-width="1.2"/>
+         <text x="${pillX + w / 2}" y="68.5" text-anchor="middle" font-family="${FONT}" font-size="12" font-weight="800" fill="#C7D2FE">SUBAGENT</text>`
+      );
+      pillX += w + pillGap;
+    }
+
+    if (structuredFiles) {
+      const countLabel = `${totalFiles} ${totalFiles === 1 ? "FILE" : "FILES"}`;
+      const countW = Math.max(60, Math.ceil(countLabel.length * 8.4 + 18));
+      if (pillX + countW <= pillRightLimit) {
+        statusPills.push(
+          `<rect x="${pillX}" y="52" width="${countW}" height="24" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+           <text x="${pillX + countW / 2}" y="68.5" text-anchor="middle" font-family="${FONT}" font-size="12" font-weight="800" fill="#F1F5F9">${escXml(countLabel)}</text>`
+        );
+        pillX += countW + pillGap;
+      }
+
+      if (hasTotalDiffStats) {
+        const showAdd = item.diffAdditions !== undefined && (item.diffAdditions > 0 || !item.diffDeletions);
+        const showDel = item.diffDeletions !== undefined && (item.diffDeletions > 0 || !item.diffAdditions);
+        const addStr = showAdd ? `+${item.diffAdditions}` : "";
+        const delStr = showDel ? `-${item.diffDeletions}` : "";
+        const addW = addStr ? Math.ceil(addStr.length * 8.2) : 0;
+        const delW = delStr ? Math.ceil(delStr.length * 8.2) : 0;
+        const innerGap = addStr && delStr ? 7 : 0;
+        const statsW = addW + delW + innerGap + 18;
+        if (pillX + statsW <= pillRightLimit) {
+          let statsInner = "";
+          let sx = pillX + 9;
+          if (addStr) {
+            statsInner += `<text x="${sx}" y="68.5" font-family="${MONO}" font-size="13" font-weight="800" fill="#34D399">${addStr}</text>`;
+            sx += addW + innerGap;
+          }
+          if (delStr) {
+            statsInner += `<text x="${sx}" y="68.5" font-family="${MONO}" font-size="13" font-weight="800" fill="#FB7185">${delStr}</text>`;
+          }
+          statusPills.push(
+            `<rect x="${pillX}" y="52" width="${statsW}" height="24" rx="6" fill="#0F172A" stroke="#334155" stroke-width="1.2"/>
+             ${statsInner}`
+          );
+          pillX += statsW + pillGap;
+        }
+      }
+
+      if (anyOutsideWorkspace) {
+        const fullOutsideW = 112;
+        const shortOutsideW = 74;
+        const useFull = pillX + fullOutsideW <= pillRightLimit;
+        const useShort = !useFull && pillX + shortOutsideW <= pillRightLimit;
+        if (useFull || useShort) {
+          const w = useFull ? fullOutsideW : shortOutsideW;
+          const label = useFull ? "OUTSIDE ROOT" : "OUTSIDE";
+          statusPills.push(
+            `<rect x="${pillX}" y="52" width="${w}" height="24" rx="6" fill="#451A03" stroke="#F59E0B" stroke-width="1.2"/>
+             <text x="${pillX + w / 2}" y="68.5" text-anchor="middle" font-family="${FONT}" font-size="11.5" font-weight="800" fill="#FCD34D">${label}</text>`
+          );
+          pillX += w + pillGap;
+        }
+      }
+    }
+  }
+
+  const hasStatusRow = statusPills.length > 0;
+  let titleBlockSvg = "";
+  if (item.parentThreadTitle) {
+    const titleY = hasStatusRow ? 108 : 98;
+    const parentY = hasStatusRow ? 135 : 128;
+    const titleSize = hasStatusRow ? 22 : 24;
+    titleBlockSvg = `
+      <text x="20" y="${titleY}" font-family="${FONT}" font-size="${titleSize}" font-weight="800" fill="#FFFFFF">${escXml(truncate(actorTitle, 24))}</text>
+      <text x="20" y="${parentY}" font-family="${FONT}" font-size="15" font-weight="600" fill="#94A3B8">↳ ${escXml(truncate(item.parentThreadTitle, 30))}</text>
+    `;
+  } else {
+    const wrappedTitle = wrapTitleWithEllipsis(actorTitle, hasStatusRow ? 28 : 26, 2);
+    if (wrappedTitle.length === 1) {
+      titleBlockSvg = `<text x="20" y="${hasStatusRow ? 120 : 112}" font-family="${FONT}" font-size="${hasStatusRow ? 23 : 25}" font-weight="800" fill="#FFFFFF">${escXml(wrappedTitle[0] ?? "")}</text>`;
+    } else {
+      const y1 = hasStatusRow ? 106 : 96;
+      const y2 = hasStatusRow ? 133 : 126;
+      const sz = hasStatusRow ? 20.5 : 22;
+      titleBlockSvg = `
+        <text x="20" y="${y1}" font-family="${FONT}" font-size="${sz}" font-weight="800" fill="#FFFFFF">${escXml(wrappedTitle[0] ?? "")}</text>
+        <text x="20" y="${y2}" font-family="${FONT}" font-size="${sz}" font-weight="700" fill="#E2E8F0">${escXml(wrappedTitle[1] ?? "")}</text>
+      `;
+    }
+  }
+
+  // Bottom-left project pill + optional branch
+  const projLabel = truncate(item.projectName, 16);
+  const projPillW = Math.min(184, Math.max(58, Math.ceil(projLabel.length * 9.6 + 24)));
+  let branchSvg = "";
+  if (item.branch) {
+    const branchStartX = 20 + projPillW + 10;
+    const branchAvailW = 390 - branchStartX;
+    if (branchAvailW >= 68) {
+      const maxBranchChars = Math.max(6, Math.floor((branchAvailW - 18) / 7.8));
+      const branchLabel = truncate(item.branch, maxBranchChars);
+      branchSvg = `
+        <g clip-path="url(#apr-left-branch-clip)">
+          <circle cx="${branchStartX + 4}" cy="166" r="2.3" fill="none" stroke="#64748B" stroke-width="1.6"/>
+          <circle cx="${branchStartX + 4}" cy="175" r="2.3" fill="none" stroke="#64748B" stroke-width="1.6"/>
+          <circle cx="${branchStartX + 11}" cy="168" r="2.3" fill="none" stroke="#64748B" stroke-width="1.6"/>
+          <path d="M${branchStartX + 4} 168.5v4.2M${branchStartX + 11} 170.5c0 3-7 1.5-7 4.2" fill="none" stroke="#64748B" stroke-width="1.5" stroke-linecap="round"/>
+          <text x="${branchStartX + 18}" y="175" font-family="${FONT}" font-size="13.5" font-weight="700" fill="#94A3B8">${escXml(branchLabel)}</text>
+        </g>
+      `;
+    }
+  }
+
+  // ---- 2. Right Panoramic Detail Box (x = 412..1578, w = 1166, y = 16..154, h = 138) ----
+  const clipDefs: string[] = [
+    `<clipPath id="apr-left-clip"><rect x="18" y="48" width="374" height="106"/></clipPath>`,
+    `<clipPath id="apr-left-branch-clip"><rect x="20" y="154" width="372" height="32"/></clipPath>`,
+    `<clipPath id="apr-box-clip"><rect x="414" y="18" width="1162" height="134" rx="10"/></clipPath>`
+  ];
+
+  let detailBoxBodySvg = "";
+  let hasMore = false;
+  let scrollRangeStr = "";
+  let reasonShownInBody = false;
+
+  if (structuredFiles) {
+    const singleFile = structuredFiles.length === 1 && overflowCount === 0 ? structuredFiles[0]! : null;
+    const diffLines = item.diffPreviewLines ?? [];
+
+    if (singleFile && diffLines.length > 0) {
+      // ---- Layout 1: Single File WITH Diff Preview ----
+      const style = APPROVAL_OP_STYLE[singleFile.op];
+      const addCount = singleFile.additions ?? item.diffAdditions;
+      const delCount = singleFile.deletions ?? item.diffDeletions;
+      const stats = renderDiffStatsRight(1562, 41, 17, addCount, delCount);
+      const pathX = 492;
+      const pathRightLimit = stats.widthPx > 0 ? 1562 - stats.widthPx - 18 : 1562;
+      const pathAvailPx = Math.max(120, pathRightLimit - pathX);
+      const maxPathChars = Math.max(18, Math.floor(pathAvailPx / 10.2));
+      const formatted = formatEntryPathForWidth(singleFile, pathOpts, maxPathChars);
+      const compFull = compactApprovalPath(singleFile.path, pathOpts);
+      clipDefs.push(
+        `<clipPath id="apr-diff-hdr-clip"><rect x="${pathX}" y="18" width="${pathAvailPx}" height="36"/></clipPath>`
+      );
+
+      const maxScroll = Math.max(0, diffLines.length - SINGLE_DIFF_VISIBLE_LINES);
+      const start = Math.min(Math.max(0, scrollLine), maxScroll);
+      const shown = diffLines.slice(start, start + SINGLE_DIFF_VISIBLE_LINES);
+      hasMore = diffLines.length > SINGLE_DIFF_VISIBLE_LINES;
+      if (hasMore) {
+        scrollRangeStr = `${start + 1}-${Math.min(diffLines.length, start + SINGLE_DIFF_VISIBLE_LINES)}/${diffLines.length}`;
+      }
+
+      const diffRowsSvg = shown
+        .map((line, idx) => {
+          const rowY = 58 + idx * 30;
+          const textY = 78 + idx * 30;
+          const displayLine = preserveLeadingSpaces(truncate(line.text, 96));
+          if (line.kind === "add") {
+            return `
+              <rect x="416" y="${rowY}" width="1158" height="28" rx="4" fill="#052E16" opacity="0.62"/>
+              <text x="428" y="${textY}" font-family="${MONO}" font-size="18" font-weight="800" fill="#34D399">+</text>
+              <text x="448" y="${textY}" font-family="${MONO}" font-size="18" font-weight="600" fill="#6EE7B7">${escXml(displayLine)}</text>
+            `;
+          }
+          if (line.kind === "del") {
+            return `
+              <rect x="416" y="${rowY}" width="1158" height="28" rx="4" fill="#450A0A" opacity="0.62"/>
+              <text x="428" y="${textY}" font-family="${MONO}" font-size="18" font-weight="800" fill="#FB7185">-</text>
+              <text x="448" y="${textY}" font-family="${MONO}" font-size="18" font-weight="600" fill="#FDA4AF">${escXml(displayLine)}</text>
+            `;
+          }
+          if (line.kind === "hunk") {
+            return `
+              <rect x="416" y="${rowY}" width="1158" height="28" rx="4" fill="#0C2538" opacity="0.52"/>
+              <text x="428" y="${textY}" font-family="${MONO}" font-size="17" font-weight="700" fill="#7DD3FC">${escXml(truncate(line.text, 98))}</text>
+            `;
+          }
+          return `<text x="448" y="${textY}" font-family="${MONO}" font-size="18" font-weight="600" fill="#94A3B8">${escXml(displayLine)}</text>`;
+        })
+        .join("");
+
+      detailBoxBodySvg = `
+        <g clip-path="url(#apr-box-clip)">
+          <title>${escXml(compFull.display)}</title>
+          <rect x="412" y="16" width="1166" height="38" fill="#0F172A"/>
+          <line x1="414" y1="54" x2="1576" y2="54" stroke="#1E293B" stroke-width="1.5"/>
+          <rect x="426" y="23" width="54" height="24" rx="6" fill="${style.bg}" stroke="${style.border}" stroke-width="1.3"/>
+          <text x="453" y="39.5" text-anchor="middle" font-family="${FONT}" font-size="12" font-weight="800" fill="${style.fg}">${style.full}</text>
+          <text x="${pathX}" y="41" font-family="${FONT}" font-size="19" clip-path="url(#apr-diff-hdr-clip)">${renderTwoTonePathTspans(formatted.dir, formatted.base, formatted.outsideWorkspace)}</text>
+          ${stats.svg}
+          ${diffRowsSvg}
+        </g>
+      `;
+    } else if (singleFile) {
+      // ---- Layout 2: Single File WITHOUT Diff Preview ----
+      const style = APPROVAL_OP_STYLE[singleFile.op];
+      const comp = compactApprovalPath(singleFile.path, pathOpts);
+      const oldComp = singleFile.oldPath ? compactApprovalPath(singleFile.oldPath, pathOpts) : null;
+      const outside = comp.outsideWorkspace || Boolean(oldComp?.outsideWorkspace);
+
+      let headlineBase = comp.base || comp.display;
+      let dirDisplay = comp.dir;
+      if (oldComp) {
+        if (oldComp.dir === comp.dir) {
+          headlineBase = `${oldComp.base} → ${comp.base}`;
+        } else {
+          dirDisplay = `${oldComp.display} → ${comp.dir || "./"}`;
+        }
+      }
+
+      const addCount = singleFile.additions ?? item.diffAdditions;
+      const delCount = singleFile.deletions ?? item.diffDeletions;
+      const stats = renderDiffStatsRight(1560, 58, 20, addCount, delCount);
+
+      let rightBadgeSvg = stats.svg;
+      let rightReservedPx = stats.widthPx > 0 ? stats.widthPx + 20 : 0;
+      if (stats.widthPx === 0 && outside) {
+        const badgeW = 126;
+        const badgeX = 1560 - badgeW;
+        rightBadgeSvg = `
+          <rect x="${badgeX}" y="35" width="${badgeW}" height="28" rx="7" fill="#451A03" stroke="#F59E0B" stroke-width="1.3"/>
+          <text x="${badgeX + badgeW / 2}" y="53.5" text-anchor="middle" font-family="${FONT}" font-size="12.5" font-weight="800" fill="#FCD34D">OUTSIDE ROOT</text>
+        `;
+        rightReservedPx = badgeW + 20;
+      }
+
+      const nameX = 510;
+      const nameAvailPx = Math.max(160, 1560 - nameX - rightReservedPx);
+      const maxBaseChars = Math.max(12, Math.floor(nameAvailPx / 13.6));
+      const fittedBase = middleTruncate(headlineBase, maxBaseChars);
+      clipDefs.push(
+        `<clipPath id="apr-single-name-clip"><rect x="${nameX}" y="22" width="${nameAvailPx}" height="48"/></clipPath>`
+      );
+
+      const dirFitted = dirDisplay
+        ? fitPathToBudget(dirDisplay, "", 92).dir || middleTruncate(dirDisplay, 92)
+        : "";
+      const dirLineSvg = dirFitted
+        ? `<text x="432" y="96" font-family="${FONT}" font-size="19">${renderDirTspans(dirFitted, outside)}</text>`
+        : `<text x="432" y="96" font-family="${FONT}" font-size="19" font-weight="600" fill="#64748B">Workspace root · ${escXml(truncate(item.projectName, 36))}</text>`;
+
+      let line3Svg = "";
+      if (meaningfulReason) {
+        reasonShownInBody = true;
+        line3Svg = `<text x="432" y="132" font-family="${FONT}" font-size="16" font-weight="600" fill="#CBD5E1">${escXml(truncate(meaningfulReason, 96))}</text>`;
+      } else if (outside) {
+        const homeDisplay = compactApprovalPath(singleFile.path, {}).display;
+        line3Svg = `
+          <text x="432" y="132" font-family="${FONT}" font-size="15.5" font-weight="600" fill="#64748B">Full path:</text>
+          <text x="506" y="132" font-family="${FONT}" font-size="15.5" font-weight="600" fill="#94A3B8">${escXml(middleTruncate(homeDisplay, 84))}</text>
+        `;
+      } else if (item.worktreePath) {
+        const wtLabel = item.branch
+          ? `Worktree · ${item.branch}`
+          : `Worktree · ${compactApprovalPath(item.worktreePath, {}).display}`;
+        line3Svg = `<text x="432" y="132" font-family="${FONT}" font-size="15.5" font-weight="600" fill="#64748B">${escXml(truncate(wtLabel, 92))}</text>`;
+      } else {
+        const relHint = item.branch
+          ? `Relative to ${item.projectName} · ${item.branch}`
+          : `Relative to ${item.projectName}`;
+        line3Svg = `<text x="432" y="132" font-family="${FONT}" font-size="15.5" font-weight="600" fill="#64748B">${escXml(truncate(relHint, 92))}</text>`;
+      }
+
+      detailBoxBodySvg = `
+        <g clip-path="url(#apr-box-clip)">
+          <title>${escXml(comp.display)}</title>
+          <rect x="432" y="34" width="64" height="30" rx="7" fill="${style.bg}" stroke="${style.border}" stroke-width="1.4"/>
+          <text x="464" y="54" text-anchor="middle" font-family="${FONT}" font-size="13.5" font-weight="800" fill="${style.fg}">${style.full}</text>
+          <text x="${nameX}" y="58" font-family="${FONT}" font-size="25" font-weight="800" fill="#FFFFFF" clip-path="url(#apr-single-name-clip)">${escXml(fittedBase)}</text>
+          ${rightBadgeSvg}
+          ${dirLineSvg}
+          ${line3Svg}
+        </g>
+      `;
+    } else {
+      type GridCell =
+        | { kind: "file"; entry: NonNullable<PendingApprovalItem["files"]>[number] }
+        | { kind: "overflow"; count: number };
+
+      const cells: GridCell[] = structuredFiles.map((entry) => ({ kind: "file", entry }));
+      if (overflowCount > 0) {
+        cells.push({ kind: "overflow", count: overflowCount });
+      }
+
+      if (cells.length <= FILE_LIST_SINGLE_COL_ROWS) {
+        // ---- Layout 3: 2–4 Files (1-column rich list, all visible) ----
+        const count = cells.length;
+        const rowCenters =
+          count === 2
+            ? [58, 112]
+            : count === 3
+              ? [46, 85, 124]
+              : [37, 69, 101, 133];
+        const fontSize = count === 2 ? 21 : count === 3 ? 20 : 19;
+        const pillH = count === 4 ? 22 : 24;
+        const rowBlocks: string[] = [];
+
+        for (let i = 0; i < count; i += 1) {
+          const cell = cells[i]!;
+          const cy = rowCenters[i]!;
+          const baselineY = cy + Math.round(fontSize * 0.34);
+          const pillY = Math.round(cy - pillH / 2);
+
+          if (i > 0) {
+            const sepY = (rowCenters[i - 1]! + cy) / 2;
+            rowBlocks.push(
+              `<line x1="428" y1="${sepY}" x2="1562" y2="${sepY}" stroke="#1E293B" stroke-opacity="0.7" stroke-width="1"/>`
+            );
+          }
+
+          if (cell.kind === "overflow") {
+            rowBlocks.push(`
+              <rect x="428" y="${pillY}" width="24" height="${pillH}" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+              <text x="440" y="${pillY + pillH - 6}" text-anchor="middle" font-family="${MONO}" font-size="13" font-weight="800" fill="#94A3B8">+</text>
+              <text x="464" y="${baselineY}" font-family="${FONT}" font-size="${fontSize - 1}" font-weight="700" fill="#94A3B8">+${cell.count} more in T3</text>
+            `);
+            continue;
+          }
+
+          const entry = cell.entry;
+          const style = APPROVAL_OP_STYLE[entry.op];
+          const compFull = compactApprovalPath(entry.path, pathOpts);
+          const stats = renderDiffStatsRight(1562, baselineY, 16, entry.additions, entry.deletions);
+          const textX = 464;
+          const availPx = Math.max(140, 1562 - textX - (stats.widthPx > 0 ? stats.widthPx + 18 : 0));
+          const maxChars = Math.max(18, Math.floor(availPx / (fontSize * 0.53)));
+          const formatted = formatEntryPathForWidth(entry, pathOpts, maxChars);
+
+          clipDefs.push(
+            `<clipPath id="apr-row-clip-${i}"><rect x="${textX}" y="${cy - 17}" width="${availPx}" height="34"/></clipPath>`
+          );
+
+          rowBlocks.push(`
+            <g>
+              <title>${escXml(compFull.display)}</title>
+              <rect x="428" y="${pillY}" width="24" height="${pillH}" rx="6" fill="${style.bg}" stroke="${style.border}" stroke-width="1.2"/>
+              <text x="440" y="${pillY + pillH - 6}" text-anchor="middle" font-family="${MONO}" font-size="13" font-weight="800" fill="${style.fg}">${style.short}</text>
+              <text x="${textX}" y="${baselineY}" font-family="${FONT}" font-size="${fontSize}" clip-path="url(#apr-row-clip-${i})">${renderTwoTonePathTspans(formatted.dir, formatted.base, formatted.outsideWorkspace)}</text>
+              ${stats.svg}
+            </g>
+          `);
+        }
+
+        detailBoxBodySvg = `<g clip-path="url(#apr-box-clip)">${rowBlocks.join("")}</g>`;
+      } else {
+        // ---- Layout 4: 5+ Files (2-column × 4-row compact grid, 8 visible at once) ----
+        const totalRows = Math.ceil(cells.length / FILE_LIST_GRID_COLS);
+        const maxScroll = Math.max(0, totalRows - FILE_LIST_GRID_ROWS);
+        const startRow = Math.min(Math.max(0, scrollLine), maxScroll);
+        hasMore = totalRows > FILE_LIST_GRID_ROWS;
+        if (hasMore) {
+          const visStart = startRow * FILE_LIST_GRID_COLS + 1;
+          const lastVisibleCellIdx = (startRow + FILE_LIST_GRID_ROWS) * FILE_LIST_GRID_COLS;
+          const visEnd =
+            overflowCount > 0 && lastVisibleCellIdx >= cells.length
+              ? totalFiles
+              : Math.min(totalFiles, lastVisibleCellIdx);
+          scrollRangeStr = `${visStart}-${visEnd}/${totalFiles}`;
+        }
+
+        const rowCenters = [37, 69, 101, 133];
+        const colBounds = [
+          { x: 424, right: 983 },
+          { x: 1007, right: 1566 }
+        ];
+        const gridSvg: string[] = [
+          `<line x1="995" y1="24" x2="995" y2="146" stroke="#1E293B" stroke-width="1.5"/>`,
+          `<line x1="424" y1="53" x2="1566" y2="53" stroke="#1E293B" stroke-opacity="0.55" stroke-width="1"/>`,
+          `<line x1="424" y1="85" x2="1566" y2="85" stroke="#1E293B" stroke-opacity="0.55" stroke-width="1"/>`,
+          `<line x1="424" y1="117" x2="1566" y2="117" stroke="#1E293B" stroke-opacity="0.55" stroke-width="1"/>`
+        ];
+
+        for (let r = 0; r < FILE_LIST_GRID_ROWS; r += 1) {
+          const cy = rowCenters[r]!;
+          const baselineY = cy + 6;
+          const pillY = cy - 11;
+          for (let c = 0; c < FILE_LIST_GRID_COLS; c += 1) {
+            const cellIdx = (startRow + r) * FILE_LIST_GRID_COLS + c;
+            const cell = cells[cellIdx];
+            if (!cell) continue;
+            const bounds = colBounds[c]!;
+            const textX = bounds.x + 30;
+
+            if (cell.kind === "overflow") {
+              gridSvg.push(`
+                <rect x="${bounds.x}" y="${pillY}" width="22" height="22" rx="5" fill="#1E293B" stroke="#475569" stroke-width="1.1"/>
+                <text x="${bounds.x + 11}" y="${pillY + 15.5}" text-anchor="middle" font-family="${MONO}" font-size="12" font-weight="800" fill="#94A3B8">+</text>
+                <text x="${textX}" y="${baselineY}" font-family="${FONT}" font-size="17" font-weight="700" fill="#94A3B8">+${cell.count} more in T3</text>
+              `);
+              continue;
+            }
+
+            const entry = cell.entry;
+            const style = APPROVAL_OP_STYLE[entry.op];
+            const compFull = compactApprovalPath(entry.path, pathOpts);
+            const stats = renderDiffStatsRight(
+              bounds.right,
+              baselineY,
+              14,
+              entry.additions,
+              entry.deletions
+            );
+            const availPx = Math.max(
+              100,
+              bounds.right - textX - (stats.widthPx > 0 ? stats.widthPx + 10 : 0)
+            );
+            const maxChars = Math.max(14, Math.floor(availPx / 9.6));
+            const formatted = formatEntryPathForWidth(entry, pathOpts, maxChars);
+
+            const clipId = `apr-cell-${r}-${c}`;
+            clipDefs.push(
+              `<clipPath id="${clipId}"><rect x="${textX}" y="${cy - 15}" width="${availPx}" height="30"/></clipPath>`
+            );
+
+            gridSvg.push(`
+              <g>
+                <title>${escXml(compFull.display)}</title>
+                <rect x="${bounds.x}" y="${pillY}" width="22" height="22" rx="5" fill="${style.bg}" stroke="${style.border}" stroke-width="1.1"/>
+                <text x="${bounds.x + 11}" y="${pillY + 15.5}" text-anchor="middle" font-family="${MONO}" font-size="12" font-weight="800" fill="${style.fg}">${style.short}</text>
+                <text x="${textX}" y="${baselineY}" font-family="${FONT}" font-size="18" clip-path="url(#${clipId})">${renderTwoTonePathTspans(formatted.dir, formatted.base, formatted.outsideWorkspace)}</text>
+                ${stats.svg}
+              </g>
+            `);
+          }
+        }
+
+        detailBoxBodySvg = `<g clip-path="url(#apr-box-clip)">${gridSvg.join("")}</g>`;
+      }
+    }
+  } else {
+    // ---- Layout 5: Shell Commands & Other Approvals ----
+    const commandPrefix =
+      item.requestKind === "command"
+        ? "$ "
+        : item.requestKind === "file-change"
+          ? "✎ "
+          : item.requestKind === "file-read"
+            ? "◉ "
+            : "▸ ";
+
+    const rawDetail = item.prompt?.trim()
+      ? `${commandPrefix}${item.prompt.trim()}`
+      : item.detailsLoaded
+        ? `${commandPrefix}${kindLabel} request (press OPEN IN T3 for full context)`
+        : "Loading command details from T3 Code…";
+
+    const allLines = wrapShellCommand(rawDetail, COMMAND_BOX_COLS);
+    const maxScroll = Math.max(0, allLines.length - COMMAND_VISIBLE_LINES);
+    const start = Math.min(Math.max(0, scrollLine), maxScroll);
+    const shown = allLines.slice(start, start + COMMAND_VISIBLE_LINES);
+    hasMore = allLines.length > COMMAND_VISIBLE_LINES;
+    if (hasMore) {
+      scrollRangeStr = `${start + 1}-${Math.min(allLines.length, start + COMMAND_VISIBLE_LINES)}/${allLines.length}`;
+    }
+
+    const lineY = [44, 74, 104, 134];
+    const cmdFill = danger ? "#FFE4E6" : "#F8FAFC";
+    const linesSvg = shown
+      .map((line, idx) => {
+        const y = lineY[idx]!;
+        if (idx === 0 && start === 0 && line.startsWith(commandPrefix)) {
+          const rest = line.slice(commandPrefix.length);
+          const prefixSym = commandPrefix.trimEnd();
+          return `
+            <text x="432" y="${y}" font-family="${MONO}" font-size="19" font-weight="800" fill="${accent}">${escXml(prefixSym)}</text>
+            <text x="455" y="${y}" font-family="${MONO}" font-size="19" font-weight="700" fill="${cmdFill}">${escXml(rest)}</text>
+          `;
+        }
+        return `<text x="432" y="${y}" font-family="${MONO}" font-size="19" font-weight="700" fill="${cmdFill}">${escXml(line)}</text>`;
+      })
+      .join("");
+
+    detailBoxBodySvg = `<g clip-path="url(#apr-box-clip)">${linesSvg}</g>`;
+  }
+
+  // ---- 3. Bottom Footer Bar (y = 179, x = 414..1576) ----
+  const legendParts: string[] = [];
+  if (hasMore) legendParts.push("DIAL 2: SCROLL");
+  if (total > 1) legendParts.push("DIAL 1: NEXT");
+  legendParts.push("CONFIRM ABOVE");
+  const legendText = legendParts.join(" · ");
+  const legendWidthPx = Math.ceil(legendText.length * 8.1);
+
+  let scrollPillSvg = "";
+  let rightZoneStart = 1576 - legendWidthPx - 16;
+  if (hasMore && scrollRangeStr) {
+    const scrollPillText = `↕ ${scrollRangeStr}`;
+    const scrollPillW = Math.max(72, Math.ceil(scrollPillText.length * 8.1 + 18));
+    const scrollPillX = 1576 - legendWidthPx - 12 - scrollPillW;
+    scrollPillSvg = `
+      <rect x="${scrollPillX}" y="162" width="${scrollPillW}" height="24" rx="6" fill="#0F172A" stroke="${accent}" stroke-opacity="0.6" stroke-width="1.3"/>
+      <text x="${scrollPillX + scrollPillW / 2}" y="178.5" text-anchor="middle" font-family="${MONO}" font-size="12.5" font-weight="800" fill="${accent}">${escXml(scrollPillText)}</text>
+    `;
+    rightZoneStart = scrollPillX - 16;
+  }
+
+  let footerLeftText: string;
+  if (meaningfulReason && !reasonShownInBody) {
+    footerLeftText = meaningfulReason;
+  } else if (structuredFiles) {
+    if (totalFiles > 1) {
+      const opSummary = summarizeFileOps(structuredFiles, overflowCount);
+      const statSuffix = hasTotalDiffStats
+        ? ` · ${item.diffAdditions !== undefined ? `+${item.diffAdditions}` : ""}${
+            item.diffAdditions !== undefined && item.diffDeletions !== undefined ? " " : ""
+          }${item.diffDeletions !== undefined ? `-${item.diffDeletions}` : ""}`
+        : "";
+      footerLeftText = `${opSummary}${statSuffix}`;
+    } else if (item.diffPreviewLines && item.diffPreviewLines.length > 0) {
+      footerLeftText = anyOutsideWorkspace
+        ? `Outside ${item.projectName} root · CONFIRM above`
+        : item.branch
+          ? `Relative to ${item.projectName} · ${item.branch}`
+          : `Relative to ${item.projectName}`;
+    } else {
+      footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+    }
+  } else if (item.responseCapability === "not_resumable") {
+    footerLeftText = "Provider process stopped — press OPEN IN T3 to restart";
+  } else {
+    footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+  }
+
+  const leftFooterAvailPx = Math.max(120, rightZoneStart - 414);
+  const leftFooterMaxChars = Math.max(16, Math.floor(leftFooterAvailPx / 8.0));
+  clipDefs.push(
+    `<clipPath id="apr-footer-left-clip"><rect x="414" y="160" width="${leftFooterAvailPx}" height="28"/></clipPath>`
+  );
 
   return {
     accent,
     bgTop,
     bgBottom,
     inner: `
-      <!-- Left identity panel (x=20..418) -->
-      <circle cx="34" cy="36" r="8" fill="${accent}"/>
-      <text x="50" y="43" font-family="${FONT}" font-size="18" font-weight="800" fill="${accent}" letter-spacing="0.6">${escXml(truncate(kindLabel, 18))}</text>
-      <rect x="330" y="19" width="80" height="30" rx="8" fill="#0F172A" stroke="${accent}" stroke-opacity="0.55" stroke-width="1.5"/>
-      <text x="370" y="40" text-anchor="middle" font-family="${MONO}" font-size="17" font-weight="800" fill="#FFFFFF">${posText}</text>
+      <defs>${clipDefs.join("")}</defs>
 
-      ${
-        danger && item.dangerReason
-          ? `<rect x="24" y="58" width="214" height="24" rx="6" fill="#9F1239" stroke="#FB7185" stroke-width="1.2"/>
-             <text x="36" y="75" font-family="${FONT}" font-size="13" font-weight="800" fill="#FFE4E6">⚠ ${escXml(item.dangerReason)}</text>`
-          : isSubagent
-            ? `<rect x="24" y="58" width="114" height="24" rx="6" fill="#1E1B4B" stroke="#818CF8" stroke-width="1.2"/>
-               <text x="81" y="75" text-anchor="middle" font-family="${FONT}" font-size="13" font-weight="800" fill="#C7D2FE">SUBAGENT</text>`
-            : ""
-      }
+      <!-- Left identity panel (x=20..392, aligned with Dial 1 seam at x=400) -->
+      <circle cx="30" cy="31" r="7" fill="${accent}"/>
+      <text x="45" y="38" font-family="${FONT}" font-size="17" font-weight="800" fill="${accent}" letter-spacing="0.6">${escXml(truncate(kindLabel, 17))}</text>
+      <rect x="${posPillX}" y="17" width="${posPillW}" height="28" rx="8" fill="#0F172A" stroke="${accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+      <text x="${posPillX + posPillW / 2}" y="36" text-anchor="middle" font-family="${MONO}" font-size="15.5" font-weight="800" fill="#FFFFFF">${posText}</text>
 
-      <text x="24" y="${danger || isSubagent ? "116" : "96"}" font-family="${FONT}" font-size="25" font-weight="800" fill="#FFFFFF">${escXml(truncate(actorTitle, 23))}</text>
-      ${
-        item.parentThreadTitle
-          ? `<text x="24" y="144" font-family="${FONT}" font-size="15" font-weight="600" fill="#94A3B8">↳ ${escXml(truncate(item.parentThreadTitle, 32))}</text>`
-          : ""
-      }
+      ${statusPills.join("")}
+      <g clip-path="url(#apr-left-clip)">${titleBlockSvg}</g>
 
-      <rect x="24" y="156" width="${Math.min(180, Math.max(76, item.projectName.length * 11 + 26))}" height="26" rx="7" fill="#0F172A" stroke="#334155" stroke-width="1.2"/>
-      <text x="36" y="174" font-family="${FONT}" font-size="14" font-weight="700" fill="#CBD5E1">${escXml(truncate(item.projectName, 14))}</text>
+      <rect x="20" y="156" width="${projPillW}" height="28" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
+      <text x="${20 + projPillW / 2}" y="175" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" fill="#F1F5F9">${escXml(projLabel)}</text>
+      ${branchSvg}
 
-      <!-- Divider -->
-      <line x1="428" y1="22" x2="428" y2="178" stroke="${accent}" stroke-opacity="0.3" stroke-width="2"/>
+      <!-- Dial 1 seam divider -->
+      <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
 
-      <!-- Right panoramic command box (x=448..1574) -->
-      <rect x="448" y="22" width="1126" height="124" rx="12" fill="#070A10" stroke="${accent}" stroke-opacity="${danger ? "0.75" : "0.4"}" stroke-width="2"/>
-      ${codeLinesSvg}
-      ${
-        hasMore
-          ? `<rect x="1484" y="114" width="76" height="24" rx="6" fill="#1E293B"/>
-             <text x="1522" y="131" text-anchor="middle" font-family="${MONO}" font-size="13" font-weight="700" fill="${accent}">↕ ${start + 1}-${Math.min(allLines.length, start + visibleCount)}/${allLines.length}</text>`
-          : ""
-      }
+      <!-- Right panoramic detail box (x=412..1578, w=1166, h=138) -->
+      <rect x="412" y="16" width="1166" height="138" rx="12" fill="#070A10" stroke="${accent}" stroke-opacity="${danger ? "0.78" : "0.42"}" stroke-width="2"/>
+      ${detailBoxBodySvg}
 
-      <!-- Bottom context / legend strip -->
-      <text x="452" y="176" font-family="${FONT}" font-size="15" font-weight="600" fill="${danger ? "#FDA4AF" : "#CBD5E1"}">${escXml(reasonText)}</text>
-      <text x="1572" y="176" text-anchor="end" font-family="${FONT}" font-size="13" font-weight="700" fill="${accent}">${total > 1 ? "TURN DIAL 1: NEXT REQ · " : ""}${hasMore ? "DIAL 2: SCROLL · " : ""}PRESS CONFIRM ABOVE</text>
+      <!-- Bottom context and scroll/action legend -->
+      <text x="414" y="179" font-family="${FONT}" font-size="14.5" font-weight="600" fill="${danger ? "#FDA4AF" : "#CBD5E1"}" clip-path="url(#apr-footer-left-clip)">${escXml(truncate(footerLeftText, leftFooterMaxChars))}</text>
+      ${scrollPillSvg}
+      <text x="1576" y="179" text-anchor="end" font-family="${FONT}" font-size="13" font-weight="800" fill="${accent}">${escXml(legendText)}</text>
     `
   };
 }

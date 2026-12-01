@@ -1,4 +1,15 @@
+import {
+  computeOldNewDiff,
+  getApprovalMaxScroll,
+  isGenericFileChangeSummary,
+  normalizeFileChangeOp,
+  normalizePosixPath,
+  parseCodexFileChangePrompt,
+  parseUnifiedDiff
+} from "./approval-format.js";
 import type {
+  ApprovalDiffLine,
+  ApprovalFileEntry,
   DeckOverlay,
   FleetStats,
   ModelCatalogEntry,
@@ -9,6 +20,7 @@ import type {
   PendingApprovalItem,
   PendingQuestionItem,
   ProjectShell,
+  ProjectionTurnItem,
   PromptSuggestion,
   ProviderInteractionMode,
   ProviderModelPreference,
@@ -507,6 +519,7 @@ export class T3Store {
   private projects = new Map<string, ProjectShell>();
   private threads = new Map<string, ThreadShell>();
   private projections = new Map<string, { requestKey: string; payload: ThreadProjectionPayload }>();
+  private turnItemDetailFetched = new Set<string>();
   private providers: ServerProvider[] = [];
   private favorites: ModelFavorite[] = [];
   private providerModelPreferences: Record<string, ProviderModelPreference> = {};
@@ -1395,8 +1408,74 @@ export class T3Store {
   applyThreadProjection(threadId: string, payload: ThreadProjectionPayload): void {
     const thread = this.threads.get(threadId);
     const requestKey = thread?.pendingRuntimeRequest?.id ?? "none";
+    const prev = this.projections.get(threadId);
+    // Preserve any already-hydrated diff fields from previous getTurnItem calls for identical item IDs.
+    if (prev?.payload.turnItems && payload.turnItems) {
+      const prevById = new Map(prev.payload.turnItems.map((it) => [it.id, it]));
+      payload = {
+        ...payload,
+        turnItems: payload.turnItems.map((it) => {
+          if (it.type !== "file_change") return it;
+          const old = prevById.get(it.id);
+          if (!old) return it;
+          return {
+            ...it,
+            diffStr: it.diffStr ?? old.diffStr,
+            oldStr: it.oldStr ?? old.oldStr,
+            newStr: it.newStr ?? old.newStr,
+            additions: it.additions ?? old.additions,
+            deletions: it.deletions ?? old.deletions
+          };
+        })
+      };
+    }
     this.projections.set(threadId, { requestKey, payload });
     this.reconcileOverlayAfterUpdate();
+    this.emit();
+  }
+
+  /** Returns pending file-change turn items whose full diff has not yet been fetched via getTurnItem. */
+  getTurnItemsNeedingDetailFetch(): Array<{ threadId: string; itemId: string }> {
+    const out: Array<{ threadId: string; itemId: string }> = [];
+    for (const item of this.getPendingApprovalQueue()) {
+      if (item.requestKind !== "file-change" || !item.detailItemId) continue;
+      if (item.diffPreviewLines && item.diffPreviewLines.length > 0) continue;
+      const key = `${item.threadId}::${item.detailItemId}`;
+      if (this.turnItemDetailFetched.has(key)) continue;
+      out.push({ threadId: item.threadId, itemId: item.detailItemId });
+    }
+    return out;
+  }
+
+  applyTurnItemDetail(
+    threadId: string,
+    item: ProjectionTurnItem | null,
+    requestedItemId?: string
+  ): void {
+    const id = item?.id ?? requestedItemId;
+    if (id) {
+      this.turnItemDetailFetched.add(`${threadId}::${id}`);
+    }
+    if (!item) return;
+    const cached = this.projections.get(threadId);
+    if (!cached?.payload.turnItems) return;
+    let changed = false;
+    const nextItems = cached.payload.turnItems.map((existing) => {
+      if (existing.id !== item.id) return existing;
+      changed = true;
+      return {
+        ...existing,
+        ...item
+      };
+    });
+    if (!changed) return;
+    this.projections.set(threadId, {
+      ...cached,
+      payload: {
+        ...cached.payload,
+        turnItems: nextItems
+      }
+    });
     this.emit();
   }
 
@@ -1434,7 +1513,11 @@ export class T3Store {
 
     for (const thread of this.getAllThreads()) {
       const cached = this.projections.get(thread.id)?.payload;
+      const project = this.projects.get(thread.projectId);
       const projectName = this.getProjectName(thread.projectId);
+      const workspaceRoot = project?.workspaceRoot;
+      const worktreePath = thread.worktreePath ?? undefined;
+      const branch = thread.branch ?? undefined;
       const parentTitle = this.resolveParentTitle(thread);
       const isAppSubagent = Boolean(thread.lineage?.parentThreadId);
 
@@ -1452,11 +1535,143 @@ export class T3Store {
           const turnItem = [...(cached.turnItems ?? [])]
             .reverse()
             .find((it) => it.type === "approval_request" && it.requestId === req.id);
+          // Match the exact provider item and turn; never borrow nearby commands or edits.
+          const detailItem = turnItem?.nativeItemRef && turnItem.providerTurnId
+            ? cached.turnItems?.find((it) =>
+                ((req.kind === "command" && it.type === "command_execution" && Boolean(it.input)) ||
+                 (req.kind === "file-change" && it.type === "file_change" &&
+                  Boolean(it.changes?.length || it.fileName))) &&
+                it.providerTurnId === turnItem.providerTurnId &&
+                it.nativeItemRef?.driver === turnItem.nativeItemRef?.driver &&
+                it.nativeItemRef?.nativeId === turnItem.nativeItemRef?.nativeId)
+            : undefined;
+
+          let files: ApprovalFileEntry[] | undefined;
+          let filesOverflowCount: number | undefined;
+          let diffAdditions: number | undefined;
+          let diffDeletions: number | undefined;
+          let diffPreviewLines: ApprovalDiffLine[] | undefined;
+          let detail: string | undefined;
+
+          if (req.kind === "file-change") {
+            if (detailItem?.type === "file_change") {
+              if (detailItem.changes && detailItem.changes.length > 0) {
+                files = detailItem.changes.map((change) => ({
+                  op: normalizeFileChangeOp(change.operation, Boolean(change.oldPath)),
+                  path: change.path,
+                  oldPath: change.oldPath
+                }));
+                detail = detailItem.changes
+                  .map((change) =>
+                    `${change.operation} ${change.oldPath ? `${change.oldPath} -> ` : ""}${change.path}`
+                  )
+                  .join("\n");
+              } else if (detailItem.fileName) {
+                const inferredOp =
+                  detailItem.title && /\b(create|created|write|wrote|new|add|added)\b/i.test(detailItem.title)
+                    ? "add"
+                    : detailItem.title && /\b(delete|deleted|remove|removed)\b/i.test(detailItem.title)
+                      ? "delete"
+                      : detailItem.oldStr === "" && Boolean(detailItem.newStr)
+                        ? "add"
+                        : "edit";
+                files = [{ op: inferredOp, path: detailItem.fileName }];
+                detail = detailItem.fileName;
+              }
+
+              // Extract diff stats & preview lines from diffStr / oldStr+newStr / additions+deletions
+              if (detailItem.diffStr && detailItem.diffStr.trim().length > 0) {
+                const parsedDiff = parseUnifiedDiff(detailItem.diffStr);
+                if (parsedDiff.additions > 0 || parsedDiff.deletions > 0 || parsedDiff.previewLines.length > 0) {
+                  diffAdditions = detailItem.additions ?? parsedDiff.additions;
+                  diffDeletions = detailItem.deletions ?? parsedDiff.deletions;
+                  if (parsedDiff.previewLines.length > 0) {
+                    diffPreviewLines = parsedDiff.previewLines;
+                  }
+                  if (files && files.length === 1) {
+                    files[0] = {
+                      ...files[0]!,
+                      additions: diffAdditions,
+                      deletions: diffDeletions
+                    };
+                  } else if (files && parsedDiff.perFile.size > 0) {
+                    files = files.map((entry) => {
+                      const normEntry = normalizePosixPath(entry.path);
+                      const direct = parsedDiff.perFile.get(normEntry);
+                      if (direct) return { ...entry, ...direct };
+                      for (const [diffPath, stats] of parsedDiff.perFile) {
+                        if (normEntry.endsWith(`/${diffPath}`) || diffPath.endsWith(`/${normEntry}`)) {
+                          return { ...entry, ...stats };
+                        }
+                      }
+                      return entry;
+                    });
+                  }
+                }
+              } else if (detailItem.oldStr !== undefined || detailItem.newStr !== undefined) {
+                const computed = computeOldNewDiff(detailItem.oldStr, detailItem.newStr);
+                if (computed) {
+                  diffAdditions = detailItem.additions ?? computed.additions;
+                  diffDeletions = detailItem.deletions ?? computed.deletions;
+                  if (computed.previewLines.length > 0) {
+                    diffPreviewLines = computed.previewLines;
+                  }
+                  if (files && files.length === 1) {
+                    files[0] = {
+                      ...files[0]!,
+                      additions: diffAdditions,
+                      deletions: diffDeletions
+                    };
+                  }
+                }
+              }
+
+              if (diffAdditions === undefined && detailItem.additions !== undefined) {
+                diffAdditions = detailItem.additions;
+              }
+              if (diffDeletions === undefined && detailItem.deletions !== undefined) {
+                diffDeletions = detailItem.deletions;
+              }
+              if (
+                files &&
+                files.length === 1 &&
+                files[0]!.additions === undefined &&
+                files[0]!.deletions === undefined &&
+                (diffAdditions !== undefined || diffDeletions !== undefined)
+              ) {
+                files[0] = {
+                  ...files[0]!,
+                  additions: diffAdditions,
+                  deletions: diffDeletions
+                };
+              }
+            } else {
+              // Live Codex file-change approvals carry the file list directly in approval_request.prompt
+              const parsedPrompt = parseCodexFileChangePrompt(turnItem?.prompt);
+              if (parsedPrompt) {
+                files = parsedPrompt.files;
+                if (parsedPrompt.overflowCount > 0) {
+                  filesOverflowCount = parsedPrompt.overflowCount;
+                }
+              }
+            }
+          } else {
+            detail = detailItem?.input;
+          }
+
+          const prompt = detail ?? turnItem?.prompt;
+          const fallbackPromptReason =
+            detail && turnItem?.prompt !== prompt
+              ? req.kind === "file-change" && files?.length && isGenericFileChangeSummary(turnItem?.prompt)
+                ? undefined
+                : turnItem?.prompt
+              : undefined;
+          const reason = turnItem?.reason ?? fallbackPromptReason;
           const nativeSub = subagentByNode.get(req.nodeId);
           const subagentTitle =
             nativeSub?.title || (isAppSubagent ? thread.title : undefined);
           const danger = classifyApprovalDanger(
-            turnItem?.prompt,
+            prompt,
             turnItem?.fullAccessOverride
           );
 
@@ -1468,12 +1683,21 @@ export class T3Store {
             createdAt: req.createdAt,
             threadTitle: thread.title || "Untitled",
             projectName,
+            workspaceRoot,
+            worktreePath,
+            branch,
             subagentTitle,
             parentThreadTitle: nativeSub
               ? thread.title
               : parentTitle,
-            prompt: turnItem?.prompt,
-            reason: turnItem?.reason,
+            prompt,
+            reason,
+            files,
+            filesOverflowCount,
+            diffAdditions,
+            diffDeletions,
+            diffPreviewLines,
+            detailItemId: detailItem?.type === "file_change" ? detailItem.id : undefined,
             appName: turnItem?.appName,
             fullAccessOverride: turnItem?.fullAccessOverride,
             options: turnItem?.options,
@@ -1500,6 +1724,9 @@ export class T3Store {
           createdAt: req.createdAt,
           threadTitle: thread.title || "Untitled",
           projectName,
+          workspaceRoot,
+          worktreePath,
+          branch,
           subagentTitle: isAppSubagent ? thread.title : undefined,
           parentThreadTitle: parentTitle,
           responseCapability: "live",
@@ -2083,7 +2310,10 @@ export class T3Store {
   scrollOverlay(ticks: number, deviceId = "default", optionsPerPage = 4): void {
     const ov = this.getOverlay(deviceId);
     if (ov.kind === "approval") {
-      const nextScroll = Math.max(0, ov.scrollLine + ticks);
+      const { item } = this.getActiveOverlayApproval(deviceId);
+      const maxScroll = getApprovalMaxScroll(item);
+      const nextScroll = Math.min(maxScroll, Math.max(0, ov.scrollLine + ticks));
+      if (nextScroll === ov.scrollLine) return;
       this.setOverlayFor(deviceId, { ...ov, scrollLine: nextScroll });
       this.emit();
       return;
