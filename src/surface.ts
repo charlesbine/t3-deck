@@ -878,7 +878,7 @@ function buildPlusXlRightStripPanel(store: T3Store, accent: string): string {
   const esc = (s: string) =>
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const trunc = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
-  const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif";
+  const FONT = "'Helvetica Neue', Arial, sans-serif";
   const MONO = "Menlo, Monaco, monospace";
   return `
     <text x="1632" y="42" font-family="${FONT}" font-size="16" font-weight="800" fill="${accent}" letter-spacing="0.8">FLEET QUEUE · ${esc(trunc(proj.toUpperCase(), 20))}</text>
@@ -904,12 +904,14 @@ function buildPlusXlRightStripPanel(store: T3Store, accent: string): string {
 export function renderOverlayDialSvg(
   store: T3Store,
   col: number,
-  geom: SurfaceGeometry = DEFAULT_PLUS_GEOMETRY
+  geom: SurfaceGeometry = DEFAULT_PLUS_GEOMETRY,
+  precomputedFrame?: PanoramicFrame | null
 ): string | null {
-  const frame = getActivePanoramicFrame(store, geom);
+  const frame =
+    precomputedFrame !== undefined ? precomputedFrame : getActivePanoramicFrame(store, geom);
   if (!frame) return null;
   const extraRight =
-    geom.stripCols > 4 ? buildPlusXlRightStripPanel(store, frame.accent) : undefined;
+    geom.stripCols > 4 && col >= 4 ? buildPlusXlRightStripPanel(store, frame.accent) : undefined;
   return slicePanoramicFrame(frame, col, Math.max(4, geom.stripCols), extraRight);
 }
 
@@ -944,7 +946,7 @@ function renderApprovalActionSlot(store: T3Store, actionSlot: number, deviceId: 
       return renderOverlayActionKey({
         topLabel: item?.dangerous ? "⚠ CAREFUL" : "CONFIRM",
         mainLabel: "APPROVE",
-        subLabel: "HOLD: SESSION",
+        subLabel: "TAP: ONCE",
         accent: item?.dangerous ? "#F59E0B" : "#10B981",
         bgTop: item?.dangerous ? "#331D06" : "#0A2D20",
         glyph: "check",
@@ -2244,6 +2246,149 @@ function renderOverlayKeySvgInternal(
   return null;
 }
 
+async function dispatchApprovalOptimistic(
+  store: T3Store,
+  cb: SurfaceDispatchCallbacks,
+  item: PendingApprovalItem,
+  decision: ProviderApprovalDecision,
+  toastTarget: "approve" | "stop",
+  toastLabel: string,
+  toastAccent: string
+): Promise<void> {
+  const { threadId, requestId } = item;
+  store.markRequestResolvedLocally(threadId, requestId);
+  store.setToast(toastTarget, toastLabel, toastAccent, 1100);
+  try {
+    await cb.approveRequest(threadId, requestId, decision);
+  } catch (err) {
+    store.setToast(toastTarget, "FAILED", "#FB7185", 1500);
+    throw err;
+  }
+}
+
+async function dispatchQuestionAnswerOptimistic(
+  store: T3Store,
+  cb: SurfaceDispatchCallbacks,
+  threadId: string,
+  requestId: string,
+  answers: Record<string, string | string[]>
+): Promise<void> {
+  store.markRequestResolvedLocally(threadId, requestId);
+  store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+  try {
+    await cb.respondToUserInput(threadId, requestId, answers);
+  } catch (err) {
+    store.setToast("approve", "FAILED", "#FB7185", 1500);
+    throw err;
+  }
+}
+
+async function dispatchQuestionDismissOptimistic(
+  store: T3Store,
+  cb: SurfaceDispatchCallbacks,
+  threadId: string,
+  requestId: string
+): Promise<void> {
+  store.markRequestResolvedLocally(threadId, requestId);
+  try {
+    await cb.dismissUserInput(threadId, requestId);
+  } catch (err) {
+    store.setToast("stop", "FAILED", "#FB7185", 1500);
+    throw err;
+  }
+}
+
+/**
+ * Returns true ONLY when the active overlay key at `(col, row)` has a distinct long-press action
+ * (so short press must wait for keyUp). All other overlay keys execute immediately on keyDown.
+ */
+export function overlayKeyNeedsLongPress(
+  store: T3Store,
+  col: number,
+  row: number,
+  geom: SurfaceGeometry = DEFAULT_PLUS_GEOMETRY
+): boolean {
+  const ov = store.getOverlay(geom.deviceId);
+  if (ov.kind === "none") return false;
+
+  const fullSlot = row * geom.cols + col;
+  const zoneSlots = resolveDefaultZoneSlots(geom, ov.kind);
+  if (zoneSlots) {
+    const localIdx = zoneSlots.indexOf(fullSlot);
+    if (localIdx === -1) return false;
+    const rect = detectContiguousRect(zoneSlots, geom.cols);
+    if (rect) {
+      const localGeom: SurfaceGeometry = {
+        deviceId: geom.deviceId,
+        deviceType: geom.deviceType,
+        cols: rect.cols,
+        rows: rect.rows,
+        stripCols: geom.stripCols
+      };
+      const localOriginCol = (ov.originSlot % geom.cols) - rect.minCol;
+      const localOriginRow = Math.floor(ov.originSlot / geom.cols) - rect.minRow;
+      const localOriginSlot =
+        localOriginCol >= 0 &&
+        localOriginCol < rect.cols &&
+        localOriginRow >= 0 &&
+        localOriginRow < rect.rows
+          ? localOriginRow * rect.cols + localOriginCol
+          : 0;
+      return overlayKeyNeedsLongPressInternal(
+        ov,
+        col - rect.minCol,
+        row - rect.minRow,
+        localGeom,
+        localOriginSlot
+      );
+    }
+    if (zoneSlots.length === 1) {
+      return true;
+    }
+    if (ov.kind === "approval") {
+      return zoneSlots.length <= 2 || localIdx === 1;
+    }
+    if (ov.kind === "new-chat-project" || ov.kind === "new-chat-env") {
+      return localIdx !== Math.max(0, zoneSlots.indexOf(ov.originSlot));
+    }
+    return false;
+  }
+
+  return overlayKeyNeedsLongPressInternal(ov, col, row, geom, ov.originSlot);
+}
+
+function overlayKeyNeedsLongPressInternal(
+  ov: Exclude<DeckOverlay, { kind: "none" }>,
+  col: number,
+  row: number,
+  geom: SurfaceGeometry,
+  effectiveOriginSlot: number
+): boolean {
+  const useBanner = usesVirtualTopBanner(geom, ov.kind);
+  if (useBanner && row === 0) {
+    return ov.kind === "new-chat-builder" && col === 1;
+  }
+  const keyCount = geom.cols * geom.rows;
+  const slot = row * geom.cols + col;
+  const bodySlot = useBanner ? (row - 1) * geom.cols + col : slot;
+  const bodyCount = useBanner ? (geom.rows - 1) * geom.cols : keyCount;
+  const bodyOriginSlot = useBanner
+    ? effectiveOriginSlot >= geom.cols
+      ? Math.min(bodyCount - 1, effectiveOriginSlot - geom.cols)
+      : 0
+    : Math.min(keyCount - 1, effectiveOriginSlot);
+
+  if (ov.kind === "approval") {
+    // On full decks (>= 7 body keys), Key 7 is a dedicated 1-tap ALLOW ALL / ALWAYS button,
+    // so CONFIRM (bodySlot 1) can fire immediately on keyDown with zero keyUp latency!
+    return bodyCount < 7 && bodySlot === 1;
+  }
+  if (ov.kind === "new-chat-project" || ov.kind === "new-chat-env") {
+    return bodySlot !== bodyOriginSlot;
+  }
+  return false;
+}
+
 /**
  * Handles a short or long key press when an overlay is active on `geom`.
  * Returns `true` if handled by the overlay, or `false` if this key sits outside the active overlay zone.
@@ -2323,9 +2468,7 @@ async function handleSparseMixedOverlayKeyPress(
         return true;
       }
       if (item && item.responseCapability === "live") {
-        await cb.approveRequest(item.threadId, item.requestId, "accept");
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("approve", "APPROVED", "#10B981", 1100);
+        await dispatchApprovalOptimistic(store, cb, item, "accept", "approve", "APPROVED", "#10B981");
       } else {
         store.closeOverlay(deviceId);
       }
@@ -2334,13 +2477,15 @@ async function handleSparseMixedOverlayKeyPress(
     if (localCount === 2) {
       if (localIdx === 0) {
         if (item && item.responseCapability === "live") {
-          await cb.approveRequest(
-            item.threadId,
-            item.requestId,
-            isLongPress ? "acceptForSession" : "accept"
+          await dispatchApprovalOptimistic(
+            store,
+            cb,
+            item,
+            isLongPress ? "acceptForSession" : "accept",
+            "approve",
+            isLongPress ? "SESSION OK" : "APPROVED",
+            "#10B981"
           );
-          store.markRequestResolvedLocally(item.threadId, item.requestId);
-          store.setToast("approve", isLongPress ? "SESSION OK" : "APPROVED", "#10B981", 1100);
         }
         return true;
       }
@@ -2349,9 +2494,7 @@ async function handleSparseMixedOverlayKeyPress(
         return true;
       }
       if (item && item.responseCapability === "live") {
-        await cb.approveRequest(item.threadId, item.requestId, "decline");
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("stop", "DENIED", "#FB7185", 1100);
+        await dispatchApprovalOptimistic(store, cb, item, "decline", "stop", "DENIED", "#FB7185");
       } else {
         store.closeOverlay(deviceId);
       }
@@ -2364,21 +2507,21 @@ async function handleSparseMixedOverlayKeyPress(
     }
     if (localIdx === 1) {
       if (item && item.responseCapability === "live") {
-        await cb.approveRequest(
-          item.threadId,
-          item.requestId,
-          isLongPress ? "acceptForSession" : "accept"
+        await dispatchApprovalOptimistic(
+          store,
+          cb,
+          item,
+          isLongPress ? "acceptForSession" : "accept",
+          "approve",
+          isLongPress ? "SESSION OK" : "APPROVED",
+          "#10B981"
         );
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("approve", isLongPress ? "SESSION OK" : "APPROVED", "#10B981", 1100);
       }
       return true;
     }
     if (localIdx === 2) {
       if (item && item.responseCapability === "live") {
-        await cb.approveRequest(item.threadId, item.requestId, "decline");
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("stop", "DENIED", "#FB7185", 1100);
+        await dispatchApprovalOptimistic(store, cb, item, "decline", "stop", "DENIED", "#FB7185");
       }
       return true;
     }
@@ -2393,13 +2536,15 @@ async function handleSparseMixedOverlayKeyPress(
     if (localIdx === 5) {
       if (item && item.responseCapability === "live") {
         const hasAlways = Boolean(item.options?.some((o) => o.decision === "acceptAlways"));
-        await cb.approveRequest(
-          item.threadId,
-          item.requestId,
-          hasAlways ? "acceptAlways" : "acceptForSession"
+        await dispatchApprovalOptimistic(
+          store,
+          cb,
+          item,
+          hasAlways ? "acceptAlways" : "acceptForSession",
+          "approve",
+          hasAlways ? "ALWAYS OK" : "SESSION OK",
+          "#10B981"
         );
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("approve", hasAlways ? "ALWAYS OK" : "SESSION OK", "#10B981", 1100);
       }
       return true;
     }
@@ -2426,9 +2571,7 @@ async function handleSparseMixedOverlayKeyPress(
       if (q?.multiSelect) {
         const res = store.submitCurrentMultiSelectQuestion(deviceId);
         if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-          await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-          store.markRequestResolvedLocally(res.threadId, res.requestId);
-          store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+          await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
         }
       } else if (item) {
         cb.openThread(item.threadId);
@@ -2439,9 +2582,7 @@ async function handleSparseMixedOverlayKeyPress(
     const perPage = Math.max(1, localCount - 2);
     const res = store.selectQuestionOption(optIdx, deviceId, perPage);
     if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-      await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-      store.markRequestResolvedLocally(res.threadId, res.requestId);
-      store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+      await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
     }
     return true;
   }
@@ -2528,10 +2669,9 @@ async function handleVoiceActionSlot(
       }
       if (ov.phase === "draft") {
         if (!draft || !thread) return true;
-        store.updateVoiceOverlay(deviceId, { phase: "sending" });
-        await cb.sendPrompt(thread.id, draft, ov.sendMode);
         store.setToast("voice", isRunning ? "STEERED" : "VOICE SENT", "#10B981", 1200);
         store.closeOverlay(deviceId);
+        await cb.sendPrompt(thread.id, draft, ov.sendMode);
         return true;
       }
       if (ov.phase === "missing-model") {
@@ -2561,10 +2701,9 @@ async function handleVoiceActionSlot(
       if (ov.phase === "draft") {
         if (isRunning) {
           if (!draft || !thread) return true;
-          store.updateVoiceOverlay(deviceId, { phase: "sending" });
-          await cb.sendPrompt(thread.id, draft, "queue");
           store.setToast("voice", "QUEUED", "#818CF8", 1200);
           store.closeOverlay(deviceId);
+          await cb.sendPrompt(thread.id, draft, "queue");
           return true;
         }
         await cb.startVoice?.(deviceId, ov.originSlot, {
@@ -2653,15 +2792,17 @@ async function handleOverlayKeyPressInternal(
           const modelSelection: ModelSelection = chosen
             ? { instanceId: chosen.instanceId, provider: chosen.driver, model: chosen.slug }
             : (store.getDefaultModelSelectionForProject(proj) ?? { model: "claude-opus-5-5" });
+          store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
+          store.closeOverlay(geom.deviceId);
           await cb.createAndOpenThread({
             projectId: proj.id,
             modelSelection,
             interactionMode: ov.interactionMode,
             workspaceMode: ov.workspaceMode
           });
-          store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
+        } else {
+          store.closeOverlay(geom.deviceId);
         }
-        store.closeOverlay(geom.deviceId);
       }
     } else {
       store.closeOverlay(geom.deviceId);
@@ -2697,10 +2838,15 @@ async function handleOverlayKeyPressInternal(
       if (slot === 5) {
         if (!item || item.responseCapability !== "live") return true;
         const hasAlways = Boolean(item.options?.some((o) => o.decision === "acceptAlways"));
-        const decision: ProviderApprovalDecision = hasAlways ? "acceptAlways" : "acceptForSession";
-        await cb.approveRequest(item.threadId, item.requestId, decision);
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("approve", hasAlways ? "ALWAYS OK" : "SESSION OK", "#10B981", 1100);
+        await dispatchApprovalOptimistic(
+          store,
+          cb,
+          item,
+          hasAlways ? "acceptAlways" : "acceptForSession",
+          "approve",
+          hasAlways ? "ALWAYS OK" : "SESSION OK",
+          "#10B981"
+        );
         return true;
       }
     }
@@ -2712,19 +2858,19 @@ async function handleOverlayKeyPressInternal(
         return true;
       case 1:
         if (!item || item.responseCapability !== "live") return true;
-        await cb.approveRequest(
-          item.threadId,
-          item.requestId,
-          isLongPress ? "acceptForSession" : "accept"
+        await dispatchApprovalOptimistic(
+          store,
+          cb,
+          item,
+          isLongPress ? "acceptForSession" : "accept",
+          "approve",
+          isLongPress ? "SESSION OK" : "APPROVED",
+          "#10B981"
         );
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("approve", isLongPress ? "SESSION OK" : "APPROVED", "#10B981", 1100);
         return true;
       case 2:
         if (!item || item.responseCapability !== "live") return true;
-        await cb.approveRequest(item.threadId, item.requestId, "decline");
-        store.markRequestResolvedLocally(item.threadId, item.requestId);
-        store.setToast("stop", "DENIED", "#FB7185", 1100);
+        await dispatchApprovalOptimistic(store, cb, item, "decline", "stop", "DENIED", "#FB7185");
         return true;
       case 3:
         if (item) cb.openThread(item.threadId);
@@ -2739,10 +2885,15 @@ async function handleOverlayKeyPressInternal(
         if (!item || item.responseCapability !== "live") return true;
         {
           const hasAlways = Boolean(item.options?.some((o) => o.decision === "acceptAlways"));
-          const decision: ProviderApprovalDecision = hasAlways ? "acceptAlways" : "acceptForSession";
-          await cb.approveRequest(item.threadId, item.requestId, decision);
-          store.markRequestResolvedLocally(item.threadId, item.requestId);
-          store.setToast("approve", hasAlways ? "ALWAYS OK" : "SESSION OK", "#10B981", 1100);
+          await dispatchApprovalOptimistic(
+            store,
+            cb,
+            item,
+            hasAlways ? "acceptAlways" : "acceptForSession",
+            "approve",
+            hasAlways ? "ALWAYS OK" : "SESSION OK",
+            "#10B981"
+          );
         }
         return true;
     }
@@ -2763,9 +2914,7 @@ async function handleOverlayKeyPressInternal(
         if (q?.multiSelect) {
           const res = store.submitCurrentMultiSelectQuestion(geom.deviceId);
           if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-            await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-            store.markRequestResolvedLocally(res.threadId, res.requestId);
-            store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+            await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
           }
         } else if (item) {
           cb.openThread(item.threadId);
@@ -2775,9 +2924,7 @@ async function handleOverlayKeyPressInternal(
       if (slot >= 2 && slot <= 5) {
         const res = store.selectQuestionOption(slot - 2, geom.deviceId, 4);
         if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-          await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-          store.markRequestResolvedLocally(res.threadId, res.requestId);
-          store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+          await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
         }
         return true;
       }
@@ -2797,9 +2944,7 @@ async function handleOverlayKeyPressInternal(
         if (q?.multiSelect) {
           const res = store.submitCurrentMultiSelectQuestion(geom.deviceId);
           if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-            await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-            store.markRequestResolvedLocally(res.threadId, res.requestId);
-            store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+            await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
           }
         } else {
           store.scrollOverlay(1, geom.deviceId, optionsPerPage);
@@ -2808,8 +2953,7 @@ async function handleOverlayKeyPressInternal(
       }
       if (col === 2) {
         if (item && item.dismissible) {
-          await cb.dismissUserInput(item.threadId, item.requestId);
-          store.markRequestResolvedLocally(item.threadId, item.requestId);
+          await dispatchQuestionDismissOptimistic(store, cb, item.threadId, item.requestId);
         }
         return true;
       }
@@ -2823,9 +2967,7 @@ async function handleOverlayKeyPressInternal(
     if (row === optionsRow && col < optionsPerPage) {
       const res = store.selectQuestionOption(col, geom.deviceId, optionsPerPage);
       if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-        await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-        store.markRequestResolvedLocally(res.threadId, res.requestId);
-        store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+        await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
       }
       return true;
     }
@@ -2844,20 +2986,23 @@ async function handleOverlayKeyPressInternal(
     const secondary = store.getSecondarySnoozePresets();
     const preset = secondary[idx];
     if (preset && thread) {
-      await cb.snoozeThreadUntil(thread.id, preset.snoozedUntilIso);
+      store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: preset.snoozedUntilIso });
       store.setToast("snooze", `SNOOZED ${preset.shortLabel}`, "#818CF8", 1200);
       store.closeOverlay(geom.deviceId);
+      await cb.snoozeThreadUntil(thread.id, preset.snoozedUntilIso);
       return true;
     }
     if (idx === secondary.length) {
       if (thread && isThreadSnoozed(thread)) {
-        await cb.unsnoozeThread(thread.id);
+        store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: null });
         store.setToast("snooze", "UNSNOOZED", "#10B981", 1100);
+        store.closeOverlay(geom.deviceId);
+        await cb.unsnoozeThread(thread.id);
       } else {
-        await cb.resync();
         store.setToast("snooze", "RESYNCED", "#38BDF8", 1100);
+        store.closeOverlay(geom.deviceId);
+        await cb.resync();
       }
-      store.closeOverlay(geom.deviceId);
     }
     return true;
   }
@@ -2879,14 +3024,14 @@ async function handleOverlayKeyPressInternal(
       const modelSelection: ModelSelection = chosen
         ? { instanceId: chosen.instanceId, provider: chosen.driver, model: chosen.slug }
         : (store.getDefaultModelSelectionForProject(proj) ?? { model: "claude-opus-5-5" });
+      store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
+      store.closeOverlay(geom.deviceId);
       await cb.createAndOpenThread({
         projectId: proj.id,
         modelSelection,
         interactionMode: ov.interactionMode,
         workspaceMode: ov.workspaceMode
       });
-      store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
-      store.closeOverlay(geom.deviceId);
     };
 
     if (idx === 0) {
@@ -2959,14 +3104,14 @@ async function handleOverlayKeyPressInternal(
       store.closeOverlay(geom.deviceId);
       return true;
     }
+    store.setToast("new", proj.title.toUpperCase(), "#38BDF8", 1200);
+    store.closeOverlay(geom.deviceId);
     await cb.createAndOpenThread({
       projectId: proj.id,
       modelSelection,
       interactionMode: ov.interactionMode,
       workspaceMode: "local"
     });
-    store.setToast("new", proj.title.toUpperCase(), "#38BDF8", 1200);
-    store.closeOverlay(geom.deviceId);
     return true;
   }
 
@@ -3014,14 +3159,14 @@ async function handleOverlayKeyPressInternal(
       store.closeOverlay(geom.deviceId);
       return true;
     }
+    store.setToast("new", choice.label, choice.accent, 1200);
+    store.closeOverlay(geom.deviceId);
     await cb.createAndOpenThread({
       projectId: targetProject.id,
       modelSelection,
       interactionMode: ov.interactionMode,
       workspaceMode: choice.mode
     });
-    store.setToast("new", choice.label, choice.accent, 1200);
-    store.closeOverlay(geom.deviceId);
     return true;
   }
 
@@ -3039,6 +3184,8 @@ async function handleOverlayKeyPressInternal(
     const models = store.getNewChatModelCatalog(geom.deviceId);
     const entry = models[ov.page * pageSize + idx];
     if (!entry) return true;
+    store.setToast("new", entry.shortName.toUpperCase(), entry.accentColor, 1200);
+    store.closeOverlay(geom.deviceId);
     await cb.createAndOpenThread({
       projectId: ov.projectId,
       modelSelection: {
@@ -3049,8 +3196,6 @@ async function handleOverlayKeyPressInternal(
       interactionMode: ov.interactionMode,
       workspaceMode: ov.workspaceMode
     });
-    store.setToast("new", entry.shortName.toUpperCase(), entry.accentColor, 1200);
-    store.closeOverlay(geom.deviceId);
     return true;
   }
 
@@ -3073,12 +3218,14 @@ async function handleOverlayKeyPressInternal(
     const entry = models[ov.page * itemsPerPage + (idx - 1)];
     const thread = store.getFocusedThread();
     if (entry && thread && cb.setModelSelection) {
-      await cb.setModelSelection(thread.id, {
+      const nextSelection = {
         instanceId: entry.instanceId,
         model: entry.slug
-      });
+      };
+      store.applyOptimisticThreadPatch(thread.id, { modelSelection: nextSelection });
       store.setToast("model-dial", `SET: ${entry.shortName}`, entry.accentColor, 1200);
       store.closeOverlay(geom.deviceId);
+      await cb.setModelSelection(thread.id, nextSelection);
     }
     return true;
   }
@@ -3095,7 +3242,7 @@ async function handleOverlayKeyPressInternal(
     }
     if (idx === 0 && cb.setInteractionMode) {
       const next: ProviderInteractionMode = thread.interactionMode === "plan" ? "default" : "plan";
-      await cb.setInteractionMode(thread.id, next);
+      store.applyOptimisticThreadPatch(thread.id, { interactionMode: next });
       store.setToast(
         "mode-dial",
         next === "plan" ? "PLAN MODE ON" : "CODE MODE",
@@ -3103,6 +3250,7 @@ async function handleOverlayKeyPressInternal(
         1100
       );
       store.closeOverlay(geom.deviceId);
+      await cb.setInteractionMode(thread.id, next);
       return true;
     }
     const entry = store.getThreadModelEntry(thread);
@@ -3113,9 +3261,10 @@ async function handleOverlayKeyPressInternal(
     const modeIdx = idx - 1;
     if (modeIdx < allowedModes.length && cb.setRuntimeMode) {
       const m = allowedModes[modeIdx]!;
-      await cb.setRuntimeMode(thread.id, m);
+      store.applyOptimisticThreadPatch(thread.id, { runtimeMode: m });
       store.setToast("mode-dial", `MODE: ${m.toUpperCase()}`, "#10B981", 1100);
       store.closeOverlay(geom.deviceId);
+      await cb.setRuntimeMode(thread.id, m);
       return true;
     }
     const desc = entry?.reasoningDescriptor;
@@ -3126,13 +3275,15 @@ async function handleOverlayKeyPressInternal(
         (o) => o.id !== desc.id
       );
       existing.push({ id: desc.id, value: eff.id });
-      await cb.setModelSelection(thread.id, {
+      const nextSel = {
         instanceId: thread.modelSelection?.instanceId || thread.providerInstanceId,
         model: thread.modelSelection.model,
         options: existing
-      });
+      };
+      store.applyOptimisticThreadPatch(thread.id, { modelSelection: nextSel });
       store.setToast("mode-dial", `EFFORT: ${eff.label.toUpperCase()}`, "#38BDF8", 1100);
       store.closeOverlay(geom.deviceId);
+      await cb.setModelSelection(thread.id, nextSel);
     }
     return true;
   }
@@ -3149,16 +3300,17 @@ async function handleOverlayKeyPressInternal(
     }
     if (idx === 0) {
       if (store.promptSuggestion && store.promptSuggestion.threadId === thread.id) {
-        await cb.sendPrompt(thread.id, store.promptSuggestion.text, "auto");
+        const text = store.promptSuggestion.text;
         store.setToast("prompt", "SENT AI NEXT", "#22D3EE", 1200);
         store.closeOverlay(geom.deviceId);
+        await cb.sendPrompt(thread.id, text, "auto");
       }
       return true;
     }
     if (idx === 1) {
-      await cb.sendPrompt(thread.id, "Implement the proposed plan.", "auto");
       store.setToast("prompt", "IMPLEMENTING", "#10B981", 1200);
       store.closeOverlay(geom.deviceId);
+      await cb.sendPrompt(thread.id, "Implement the proposed plan.", "auto");
       return true;
     }
     if (idx === 2) {
@@ -3167,9 +3319,9 @@ async function handleOverlayKeyPressInternal(
     }
     const preset = QUICK_PROMPT_PRESETS[idx - 2];
     if (preset) {
-      await cb.sendPrompt(thread.id, preset.prompt, "auto");
       store.setToast("prompt", preset.label, preset.accent, 1200);
       store.closeOverlay(geom.deviceId);
+      await cb.sendPrompt(thread.id, preset.prompt, "auto");
     }
     return true;
   }
@@ -3204,19 +3356,19 @@ async function handleOverlayKeyPressInternal(
     const thread = store.getFocusedThread();
     switch (idx) {
       case 0:
-        if (thread) await cb.settleToggle(thread.id);
         store.closeOverlay(geom.deviceId);
+        if (thread) await cb.settleToggle(thread.id);
         return true;
       case 1:
-        if (thread) await cb.pinToggle(thread.id);
         store.closeOverlay(geom.deviceId);
+        if (thread) await cb.pinToggle(thread.id);
         return true;
       case 2:
-        if (thread?.latestRunId) {
-          await cb.markThreadUnread(thread.id);
-          store.setToast("settle", "MARKED UNREAD", "#38BDF8", 1100);
-        }
         store.closeOverlay(geom.deviceId);
+        if (thread?.latestRunId) {
+          store.setToast("settle", "MARKED UNREAD", "#38BDF8", 1100);
+          await cb.markThreadUnread(thread.id);
+        }
         return true;
       case 3:
         if (thread) {
@@ -3226,16 +3378,16 @@ async function handleOverlayKeyPressInternal(
         store.closeOverlay(geom.deviceId);
         return true;
       case 4:
-        if (thread) await cb.interruptOrStop(thread.id);
         store.closeOverlay(geom.deviceId);
+        if (thread) await cb.interruptOrStop(thread.id);
         return true;
       case 5:
         store.openSnoozeOverlay(slot, geom.deviceId);
         return true;
       case 6:
-        await cb.resync();
         store.setToast("snooze", "RESYNCED", "#38BDF8", 1100);
         store.closeOverlay(geom.deviceId);
+        await cb.resync();
         return true;
     }
     return true;
@@ -3302,14 +3454,14 @@ export async function handleOverlayDialTapOrPress(
       const modelSelection: ModelSelection = chosen
         ? { instanceId: chosen.instanceId, provider: chosen.driver, model: chosen.slug }
         : (store.getDefaultModelSelectionForProject(proj) ?? { model: "claude-opus-5-5" });
+      store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
+      store.closeOverlay(geom.deviceId);
       await cb.createAndOpenThread({
         projectId: proj.id,
         modelSelection,
         interactionMode: ov.interactionMode,
         workspaceMode: ov.workspaceMode
       });
-      store.setToast("new", proj.title.toUpperCase(), "#10B981", 1200);
-      store.closeOverlay(geom.deviceId);
       return true;
     }
     return true;
@@ -3319,12 +3471,15 @@ export async function handleOverlayDialTapOrPress(
     const thread = store.getFocusedThread();
     if (thread) {
       const untilIso = new Date(Date.now() + ov.customMinutes * 60_000).toISOString();
-      await cb.snoozeThreadUntil(thread.id, untilIso);
       const lbl =
         ov.customMinutes < 60 ? `${ov.customMinutes}M` : `${Math.round(ov.customMinutes / 60)}H`;
+      store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: untilIso });
       store.setToast("snooze", `SNOOZED ${lbl}`, "#38BDF8", 1200);
+      store.closeOverlay(geom.deviceId);
+      await cb.snoozeThreadUntil(thread.id, untilIso);
+    } else {
+      store.closeOverlay(geom.deviceId);
     }
-    store.closeOverlay(geom.deviceId);
     return true;
   }
 
@@ -3333,17 +3488,24 @@ export async function handleOverlayDialTapOrPress(
     if (thread) {
       if (ov.selectedIndex === 0) {
         if (store.promptSuggestion && store.promptSuggestion.threadId === thread.id) {
-          await cb.sendPrompt(thread.id, store.promptSuggestion.text, "auto");
+          const text = store.promptSuggestion.text;
           store.setToast("prompt", "SENT AI NEXT", "#22D3EE", 1200);
+          store.closeOverlay(geom.deviceId);
+          await cb.sendPrompt(thread.id, text, "auto");
+          return true;
         }
       } else if (ov.selectedIndex === 1) {
-        await cb.sendPrompt(thread.id, "Implement the proposed plan.", "auto");
         store.setToast("prompt", "IMPLEMENTING", "#10B981", 1200);
+        store.closeOverlay(geom.deviceId);
+        await cb.sendPrompt(thread.id, "Implement the proposed plan.", "auto");
+        return true;
       } else {
         const preset = QUICK_PROMPT_PRESETS[ov.selectedIndex - 2];
         if (preset) {
-          await cb.sendPrompt(thread.id, preset.prompt, "auto");
           store.setToast("prompt", preset.label, preset.accent, 1200);
+          store.closeOverlay(geom.deviceId);
+          await cb.sendPrompt(thread.id, preset.prompt, "auto");
+          return true;
         }
       }
     }
@@ -3361,9 +3523,7 @@ export async function handleOverlayDialTapOrPress(
   if (ov.kind === "question") {
     const res = store.selectQuestionOption(col, geom.deviceId, 4);
     if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
-      await cb.respondToUserInput(res.threadId, res.requestId, res.answers);
-      store.markRequestResolvedLocally(res.threadId, res.requestId);
-      store.setToast("approve", "ANSWERED", "#C084FC", 1100);
+      await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
     }
     return true;
   }

@@ -36,7 +36,8 @@ import {
   renderUsageKey,
   renderVoiceDialCanvas,
   renderVoiceKey,
-  svgDataUri
+  svgDataUri,
+  type PanoramicFrame
 } from "./render.js";
 import {
   isApprovalRequest,
@@ -53,11 +54,13 @@ import {
 } from "./store.js";
 import {
   geometryFromDevice,
+  getActivePanoramicFrame,
   handleOverlayDialRotate,
   handleOverlayDialTapOrPress,
   handleOverlayKeyPress,
   isFullGridPickerOverlay,
   keySlotForCoords,
+  overlayKeyNeedsLongPress,
   renderOverlayDialSvg,
   renderOverlayKeySvg,
   type SurfaceDispatchCallbacks
@@ -101,6 +104,12 @@ class LongPressTracker {
       void onLong();
     }, LONG_PRESS_MS);
     this.timers.set(actionId, timer);
+  }
+
+  /** Marks an action that already fired on keyDown so its trailing keyUp is swallowed cleanly. */
+  markConsumed(actionId: string): void {
+    this.clear(actionId);
+    this.firedLong.add(actionId);
   }
 
   /** Consumes a pending long-press release so releasing a key that opened an overlay won't tap inside it. */
@@ -181,22 +190,29 @@ const surfaceCallbacks: SurfaceDispatchCallbacks = {
     const thread = store.getThreadById(threadId);
     if (!thread) return;
     if (isThreadSettled(thread)) {
-      await client.unsettleThread(threadId);
+      store.applyOptimisticThreadPatch(threadId, { settledOverride: "active", settledAt: null });
       store.setToast("settle", "UNSETTLED", "#38BDF8");
+      await client.unsettleThread(threadId);
     } else {
-      await client.settleThread(threadId);
+      store.applyOptimisticThreadPatch(threadId, {
+        settledOverride: "settled",
+        settledAt: new Date().toISOString()
+      });
       store.setToast("settle", "SETTLED", "#10B981");
+      await client.settleThread(threadId);
     }
   },
   pinToggle: async (threadId) => {
     const thread = store.getThreadById(threadId);
     if (!thread) return;
     if (thread.pinnedAt) {
-      await client.unpinThread(threadId);
+      store.applyOptimisticThreadPatch(threadId, { pinnedAt: null });
       store.setToast("settle", "UNPINNED", "#94A3B8");
+      await client.unpinThread(threadId);
     } else {
-      await client.pinThread(threadId);
+      store.applyOptimisticThreadPatch(threadId, { pinnedAt: new Date().toISOString() });
       store.setToast("settle", "PINNED ★", "#F59E0B");
+      await client.pinThread(threadId);
     }
   },
   markThreadUnread: (threadId) => client.markThreadUnread(threadId),
@@ -204,8 +220,8 @@ const surfaceCallbacks: SurfaceDispatchCallbacks = {
     const thread = store.getThreadById(threadId);
     const runId = thread?.activeRunId ?? thread?.latestRunId;
     if (thread && runId && isThreadRunning(thread)) {
-      await client.interruptRun(thread.id, runId);
       store.setToast("stop", "STOPPED", "#EF4444");
+      await client.interruptRun(thread.id, runId);
     }
   },
   setModelSelection: (threadId, modelSelection) =>
@@ -543,12 +559,22 @@ class VoiceSessionManager {
 
 const voiceSessions = new VoiceSessionManager();
 
+let flushGeometryCache: Map<string, SurfaceGeometry> | null = null;
+let flushFrameCache: Map<string, PanoramicFrame | null> | null = null;
+
 function geometryForAction(actionObj: {
   device?: { id?: string; type?: number; size?: { columns?: number; rows?: number } };
 }): SurfaceGeometry {
+  const deviceId = actionObj.device?.id || "default";
+  const cached = flushGeometryCache?.get(deviceId);
+  if (cached) return cached;
+
   const base = geometryFromDevice(actionObj.device);
   const ov = store.getOverlay(base.deviceId);
-  if (ov.kind === "none") return base;
+  if (ov.kind === "none") {
+    flushGeometryCache?.set(deviceId, base);
+    return base;
+  }
 
   // Discover all currently visible T3 Deck keys on this device so mixed pages (e.g. 3 T3 buttons
   // next to Spotify/OBS) AND XL / Plus XL Fleet Walls work seamlessly!
@@ -570,10 +596,12 @@ function geometryForAction(actionObj: {
   }
 
   const sorted = Array.from(visibleSlots).sort((a, b) => a - b);
-  if (sorted.length > 0 && sorted.length < base.cols * base.rows) {
-    return { ...base, activeKeySlots: sorted };
-  }
-  return base;
+  const result =
+    sorted.length > 0 && sorted.length < base.cols * base.rows
+      ? { ...base, activeKeySlots: sorted }
+      : base;
+  flushGeometryCache?.set(deviceId, result);
+  return result;
 }
 
 function keySlot(
@@ -588,12 +616,24 @@ function keySlot(
   return c ? keySlotForCoords(c.column, c.row, geometryForAction(actionObj)) : fallback;
 }
 
+const lastSentSvgByAction = new Map<string, string>();
+
 function setKeySvg(key: KeyAction, svg: string): Promise<void> {
-  return key.setImage(svgDataUri(svg));
+  if (lastSentSvgByAction.get(key.id) === svg) return Promise.resolve();
+  lastSentSvgByAction.set(key.id, svg);
+  return key.setImage(svgDataUri(svg)).catch((err) => {
+    lastSentSvgByAction.delete(key.id);
+    throw err;
+  });
 }
 
 function setDialSvg(dial: DialAction, svg: string): Promise<void> {
-  return dial.setFeedback({ canvas: svgDataUri(svg) });
+  if (lastSentSvgByAction.get(dial.id) === svg) return Promise.resolve();
+  lastSentSvgByAction.set(dial.id, svg);
+  return dial.setFeedback({ canvas: svgDataUri(svg) }).catch((err) => {
+    lastSentSvgByAction.delete(dial.id);
+    throw err;
+  });
 }
 
 function renderKeySurface(key: KeyAction, baseSvg: () => string): Promise<void> {
@@ -614,7 +654,14 @@ function renderDialSurface(dial: DialAction, baseSvg: () => string): Promise<voi
   try {
     const geom = geometryForAction(dial);
     if (store.getOverlay(geom.deviceId).kind !== "none") {
-      const ovSvg = renderOverlayDialSvg(store, dial.coordinates.column, geom);
+      let frame: PanoramicFrame | null;
+      if (flushFrameCache?.has(geom.deviceId)) {
+        frame = flushFrameCache.get(geom.deviceId) ?? null;
+      } else {
+        frame = getActivePanoramicFrame(store, geom);
+        flushFrameCache?.set(geom.deviceId, frame);
+      }
+      const ovSvg = renderOverlayDialSvg(store, dial.coordinates.column, geom, frame);
       if (ovSvg) return setDialSvg(dial, ovSvg);
     }
     return setDialSvg(dial, baseSvg());
@@ -633,6 +680,14 @@ function routeOverlayKeyDown(ev: KeyDownEvent): boolean {
   const fullSlot = row * geom.cols + column;
   if (geom.activeKeySlots && !geom.activeKeySlots.includes(fullSlot)) {
     return false; // Key sits outside overlay zone (e.g. Live Fleet Wall on XL/Plus XL)
+  }
+  if (!overlayKeyNeedsLongPress(store, column, row, geom)) {
+    pressTracker.markConsumed(ev.action.id);
+    void handleOverlayKeyPress(store, column, row, false, surfaceCallbacks, geom).catch((err) => {
+      streamDeck.logger.error(`overlay key failed: ${String(err)}`);
+      void ev.action.showAlert();
+    });
+    return true;
   }
   pressTracker.down(ev.action.id, async () => {
     try {
@@ -800,38 +855,26 @@ class ApproveAction extends SingletonAction {
     if (routeOverlayKeyDown(ev)) return;
     const slot = keySlot(ev.action, 1);
     const deviceId = geometryForAction(ev.action).deviceId;
-    pressTracker.down(ev.action.id, () => {
-      // Never blindly session-approve from base layer — open panoramic Approval Inspector first
-      if (
-        !store.openApprovalOverlay(undefined, slot, deviceId) &&
-        !store.openQuestionOverlay(undefined, slot, deviceId)
-      ) {
-        void ev.action.showAlert();
-      }
-    });
+    // Open Approval/Question Inspector immediately on keyDown (no distinct hold action on base layer)
+    // and mark consumed so releasing the key never accidentally fires CONFIRM inside the overlay.
+    pressTracker.markConsumed(ev.action.id);
+    const target = store.getActionableApprovalThread();
+    if (!target || !target.pendingRuntimeRequest) {
+      const focused = store.getFocusedThread();
+      if (focused) openThreadInApp(store.environmentId, focused.id);
+      else void ev.action.showAlert();
+      return;
+    }
+    if (isQuestionRequest(target)) {
+      store.openQuestionOverlay(target.id, slot, deviceId);
+      return;
+    }
+    store.openApprovalOverlay(target.id, slot, deviceId);
   }
 
   override onKeyUp(ev: KeyUpEvent): void {
     if (routeOverlayKeyUp(ev)) return;
-    const slot = keySlot(ev.action, 1);
-    const deviceId = geometryForAction(ev.action).deviceId;
-    pressTracker.up(ev.action.id, async () => {
-      const target = store.getActionableApprovalThread();
-      if (!target || !target.pendingRuntimeRequest) {
-        const focused = store.getFocusedThread();
-        if (focused) openThreadInApp(store.environmentId, focused.id);
-        else await ev.action.showAlert();
-        return;
-      }
-
-      if (isQuestionRequest(target)) {
-        store.openQuestionOverlay(target.id, slot, deviceId);
-        return;
-      }
-
-      // 2-step safe approval: first press opens the panoramic Approval Inspector
-      store.openApprovalOverlay(target.id, slot, deviceId);
-    });
+    pressTracker.consumeLongRelease(ev.action.id);
   }
 
   refreshAll(): void {
@@ -860,6 +903,14 @@ class StopDenyAction extends SingletonAction {
 
   override onKeyDown(ev: KeyDownEvent): void {
     if (routeOverlayKeyDown(ev)) return;
+    const approval = store.getActionableApprovalThread();
+    if (approval && isApprovalRequest(approval) && approval.pendingRuntimeRequest) {
+      const slot = keySlot(ev.action, 2);
+      const deviceId = geometryForAction(ev.action).deviceId;
+      pressTracker.markConsumed(ev.action.id);
+      store.openApprovalOverlay(approval.id, slot, deviceId);
+      return;
+    }
     pressTracker.down(ev.action.id, async () => {
       const focused = store.getFocusedThread();
       if (!focused) {
@@ -1015,6 +1066,7 @@ class NewThreadAction extends SingletonAction<NewThreadSettings> {
         await ev.action.showAlert();
         return;
       }
+      store.setToast("new", targetProj.title.toUpperCase(), "#38BDF8", 1100);
       try {
         await surfaceCallbacks.createAndOpenThread({
           projectId: targetProj.id,
@@ -1022,9 +1074,9 @@ class NewThreadAction extends SingletonAction<NewThreadSettings> {
           interactionMode: defaultMode,
           workspaceMode: targetProj.defaultThreadEnvMode === "worktree" ? "worktree" : "local"
         });
-        store.setToast("new", targetProj.title.toUpperCase(), "#38BDF8", 1100);
       } catch (err) {
         streamDeck.logger.error(`createAndOpenThread failed: ${String(err)}`);
+        store.setToast("new", "CREATE ERR", "#FB7185", 1300);
         await ev.action.showAlert();
       }
     });
@@ -1094,15 +1146,16 @@ class QuickPromptAction extends SingletonAction<QuickPromptSettings> {
       const cfg = this.settingsByAction.get(ev.action.id) ?? {};
       const promptText = (cfg.prompt || "Continue").trim();
       const mode = cfg.mode === "steer" || cfg.mode === "queue" ? cfg.mode : "auto";
+      store.setToast(
+        `prompt:${ev.action.id}`,
+        thread.activeRunId ? "STEERED" : "SENT",
+        "#22D3EE"
+      );
       try {
         await client.sendQuickMessage(thread.id, promptText, mode, thread.activeRunId);
-        store.setToast(
-          `prompt:${ev.action.id}`,
-          thread.activeRunId ? "STEERED" : "SENT",
-          "#22D3EE"
-        );
       } catch (err) {
         streamDeck.logger.error(`sendQuickMessage failed: ${String(err)}`);
+        store.setToast(`prompt:${ev.action.id}`, "SEND ERR", "#FB7185", 1300);
         await ev.action.showAlert();
       }
     });
@@ -1113,9 +1166,15 @@ class QuickPromptAction extends SingletonAction<QuickPromptSettings> {
     store.stepPromptDial(ev.payload.ticks);
   }
 
-  override async onDialUp(ev: DialUpEvent): Promise<void> {
+  override async onDialDown(ev: DialDownEvent): Promise<void> {
+    pressTracker.markConsumed(ev.action.id);
     if (routeOverlayDialTapOrPress(ev.action)) return;
     await this.dispatchDialPrompt(ev.action);
+  }
+
+  override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
+    if (routeOverlayDialTapOrPress(ev.action)) return;
   }
 
   override async onTouchTap(ev: TouchTapEvent): Promise<void> {
@@ -1148,11 +1207,12 @@ class QuickPromptAction extends SingletonAction<QuickPromptSettings> {
       return;
     }
     const picked = this.resolveDialPrompt();
+    store.setToast("prompt-dial", `SENT: ${picked.label}`, "#22D3EE", 1200);
     try {
       await client.sendQuickMessage(thread.id, picked.text, "auto", thread.activeRunId);
-      store.setToast("prompt-dial", `SENT: ${picked.label}`, "#22D3EE", 1200);
     } catch (err) {
       streamDeck.logger.error(`prompt dial dispatch failed: ${String(err)}`);
+      store.setToast("prompt-dial", "SEND ERR", "#FB7185", 1300);
       await dial.showAlert();
     }
   }
@@ -1279,12 +1339,14 @@ class SnoozeSyncAction extends SingletonAction {
       }
       try {
         if (isThreadSnoozed(thread)) {
-          await client.unsnoozeThread(thread.id);
+          store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: null });
           store.setToast("snooze", "UNSNOOZED", "#38BDF8");
+          await client.unsnoozeThread(thread.id);
         } else {
           const def = store.getDefaultSnoozePreset();
-          await client.snoozeThreadUntil(thread.id, def.snoozedUntilIso);
+          store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: def.snoozedUntilIso });
           store.setToast("snooze", `SNOOZED ${def.shortLabel}`, "#818CF8");
+          await client.snoozeThreadUntil(thread.id, def.snoozedUntilIso);
         }
       } catch (err) {
         streamDeck.logger.error(`snooze toggle failed: ${String(err)}`);
@@ -1298,9 +1360,15 @@ class SnoozeSyncAction extends SingletonAction {
     store.stepSnoozeDial(ev.payload.ticks);
   }
 
-  override async onDialUp(ev: DialUpEvent): Promise<void> {
+  override async onDialDown(ev: DialDownEvent): Promise<void> {
+    pressTracker.markConsumed(ev.action.id);
     if (routeOverlayDialTapOrPress(ev.action)) return;
     await this.applyDialSnooze(ev.action);
+  }
+
+  override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
+    if (routeOverlayDialTapOrPress(ev.action)) return;
   }
 
   override async onTouchTap(ev: TouchTapEvent): Promise<void> {
@@ -1320,14 +1388,16 @@ class SnoozeSyncAction extends SingletonAction {
     }
     try {
       if (isThreadSnoozed(thread)) {
-        await client.unsnoozeThread(thread.id);
+        store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: null });
         store.setToast("snooze-dial", "UNSNOOZED", "#10B981", 1100);
+        await client.unsnoozeThread(thread.id);
         return;
       }
       const presets = store.getResolvedSnoozePresets();
       const preset = presets[store.snoozeDialIndex % Math.max(1, presets.length)] ?? store.getDefaultSnoozePreset();
-      await client.snoozeThreadUntil(thread.id, preset.snoozedUntilIso);
+      store.applyOptimisticThreadPatch(thread.id, { snoozedUntil: preset.snoozedUntilIso });
       store.setToast("snooze-dial", `SNOOZED ${preset.shortLabel}`, "#818CF8", 1200);
+      await client.snoozeThreadUntil(thread.id, preset.snoozedUntilIso);
     } catch (err) {
       streamDeck.logger.error(`snooze dial apply failed: ${String(err)}`);
       await dial.showAlert();
@@ -1480,7 +1550,22 @@ class ThreadDialAction extends SingletonAction {
 
   override onDialDown(ev: DialDownEvent): void {
     const geom = geometryForAction(ev.action);
-    if (store.getOverlay(geom.deviceId).kind !== "none") return;
+    if (store.getOverlay(geom.deviceId).kind !== "none") {
+      pressTracker.markConsumed(ev.action.id);
+      routeOverlayDialTapOrPress(ev.action);
+      return;
+    }
+    if (!store.isPeekingAway()) {
+      pressTracker.markConsumed(ev.action.id);
+      const thread = store.getFocusedThread();
+      if (!thread) {
+        void ev.action.showAlert();
+        return;
+      }
+      openThreadInApp(store.environmentId, thread.id);
+      store.setToast("thread-dial", "OPENED IN T3", "#38BDF8", 900);
+      return;
+    }
     pressTracker.down(ev.action.id, () => {
       const current = store.returnToCurrentThread();
       if (current) {
@@ -1492,6 +1577,7 @@ class ThreadDialAction extends SingletonAction {
   }
 
   override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
     if (routeOverlayDialTapOrPress(ev.action)) return;
     pressTracker.up(ev.action.id, () => {
       const thread = store.getFocusedThread();
@@ -1583,21 +1669,23 @@ class ModelDialAction extends SingletonAction {
 
   override onDialDown(ev: DialDownEvent): void {
     const geom = geometryForAction(ev.action);
-    if (store.getOverlay(geom.deviceId).kind !== "none") return;
-    pressTracker.down(ev.action.id, () => {
-      this.toggleScope();
-    });
+    if (store.getOverlay(geom.deviceId).kind !== "none") {
+      pressTracker.markConsumed(ev.action.id);
+      routeOverlayDialTapOrPress(ev.action);
+      return;
+    }
+    if (store.pendingModelIndex !== null) {
+      pressTracker.markConsumed(ev.action.id);
+      void this.commitPending(ev.action);
+      return;
+    }
+    pressTracker.markConsumed(ev.action.id);
+    this.toggleScope();
   }
 
   override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
     if (routeOverlayDialTapOrPress(ev.action)) return;
-    pressTracker.up(ev.action.id, async () => {
-      if (store.pendingModelIndex !== null) {
-        await this.commitPending(ev.action);
-      } else {
-        this.toggleScope();
-      }
-    });
   }
 
   override async onTouchTap(ev: TouchTapEvent): Promise<void> {
@@ -1628,15 +1716,18 @@ class ModelDialAction extends SingletonAction {
     const chosen = catalog[store.pendingModelIndex];
     if (!chosen) return;
     store.clearPendingModel();
+    const nextSelection = {
+      instanceId: chosen.instanceId,
+      model: chosen.slug
+    };
+    store.applyOptimisticThreadPatch(thread.id, { modelSelection: nextSelection });
+    store.setToast("model-dial", `SET: ${chosen.shortName}`, chosen.accentColor, 1300);
 
     try {
-      await client.setModelSelection(thread.id, {
-        instanceId: chosen.instanceId,
-        model: chosen.slug
-      });
-      store.setToast("model-dial", `SET: ${chosen.shortName}`, chosen.accentColor, 1300);
+      await client.setModelSelection(thread.id, nextSelection);
     } catch (err) {
       streamDeck.logger.error(`setModelSelection failed: ${String(err)}`);
+      store.setToast("model-dial", "MODEL ERR", "#FB7185", 1300);
       await dial.showAlert();
     }
   }
@@ -1675,6 +1766,8 @@ class ModelDialAction extends SingletonAction {
 
 @action({ UUID: `${PLUGIN_ID}.mode-dial` })
 class ModeEffortDialAction extends SingletonAction {
+  private effortCommitTimers = new Map<string, NodeJS.Timeout>();
+
   override onWillAppear(ev: WillAppearEvent): void | Promise<void> {
     if (ev.action.isDial()) return this.renderDial(ev.action);
     if (ev.action.isKey()) return this.renderKey(ev.action);
@@ -1689,14 +1782,15 @@ class ModeEffortDialAction extends SingletonAction {
         return;
       }
       const next = thread.interactionMode === "plan" ? "default" : "plan";
+      store.applyOptimisticThreadPatch(thread.id, { interactionMode: next });
+      store.setToast(
+        "mode-dial",
+        next === "plan" ? "PLAN MODE ON" : "CODE MODE",
+        next === "plan" ? "#C084FC" : "#10B981",
+        1100
+      );
       try {
         await client.setInteractionMode(thread.id, next);
-        store.setToast(
-          "mode-dial",
-          next === "plan" ? "PLAN MODE ON" : "CODE MODE",
-          next === "plan" ? "#C084FC" : "#10B981",
-          1100
-        );
       } catch (err) {
         streamDeck.logger.error(`interaction mode toggle failed: ${String(err)}`);
         await ev.action.showAlert();
@@ -1731,27 +1825,43 @@ class ModeEffortDialAction extends SingletonAction {
         (o) => o.id !== desc.id
       );
       existing.push({ id: desc.id, value: chosen.id });
+      const nextSelection = {
+        instanceId: thread.modelSelection?.instanceId || thread.providerInstanceId,
+        model: thread.modelSelection.model,
+        options: existing
+      };
 
-      try {
-        await client.setModelSelection(thread.id, {
-          instanceId: thread.modelSelection?.instanceId || thread.providerInstanceId,
-          model: thread.modelSelection.model,
-          options: existing
+      // Update UI immediately on every tick so rapid spins stay 60fps with zero lost notches,
+      // and coalesce the outgoing RPC so spinning across 3 notches sends a single clean call.
+      store.applyOptimisticThreadPatch(thread.id, { modelSelection: nextSelection });
+      store.setToast("mode-dial", `EFFORT: ${chosen.label.toUpperCase()}`, "#38BDF8", 900);
+
+      const prevTimer = this.effortCommitTimers.get(thread.id);
+      if (prevTimer) clearTimeout(prevTimer);
+      const threadId = thread.id;
+      const timer = setTimeout(() => {
+        this.effortCommitTimers.delete(threadId);
+        void client.setModelSelection(threadId, nextSelection).catch((err) => {
+          streamDeck.logger.error(`effort update failed: ${String(err)}`);
+          void ev.action.showAlert();
         });
-        store.setToast("mode-dial", `EFFORT: ${chosen.label.toUpperCase()}`, "#38BDF8", 1000);
-      } catch (err) {
-        streamDeck.logger.error(`effort update failed: ${String(err)}`);
-        await ev.action.showAlert();
-      }
+      }, 80);
+      this.effortCommitTimers.set(thread.id, timer);
       return;
     }
 
     await this.cycleRuntimeMode(ev.action, ev.payload.ticks >= 0 ? 1 : -1);
   }
 
-  override async onDialUp(ev: DialUpEvent): Promise<void> {
+  override async onDialDown(ev: DialDownEvent): Promise<void> {
+    pressTracker.markConsumed(ev.action.id);
     if (routeOverlayDialTapOrPress(ev.action)) return;
     await this.cycleRuntimeMode(ev.action, 1);
+  }
+
+  override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
+    if (routeOverlayDialTapOrPress(ev.action)) return;
   }
 
   override async onTouchTap(ev: TouchTapEvent): Promise<void> {
@@ -1759,14 +1869,15 @@ class ModeEffortDialAction extends SingletonAction {
     const thread = store.getFocusedThread();
     if (!thread) return;
     const next = thread.interactionMode === "plan" ? "default" : "plan";
+    store.applyOptimisticThreadPatch(thread.id, { interactionMode: next });
+    store.setToast(
+      "mode-dial",
+      next === "plan" ? "PLAN MODE ON" : "CODE MODE",
+      next === "plan" ? "#C084FC" : "#10B981",
+      1100
+    );
     try {
       await client.setInteractionMode(thread.id, next);
-      store.setToast(
-        "mode-dial",
-        next === "plan" ? "PLAN MODE ON" : "CODE MODE",
-        next === "plan" ? "#C084FC" : "#10B981",
-        1100
-      );
     } catch (err) {
       streamDeck.logger.error(`interaction mode toggle failed: ${String(err)}`);
       await ev.action.showAlert();
@@ -1785,9 +1896,10 @@ class ModeEffortDialAction extends SingletonAction {
     const idx = allowed.indexOf(thread.runtimeMode);
     const nextIdx = ((idx >= 0 ? idx : 0) + step + allowed.length * 4) % allowed.length;
     const nextMode = allowed[nextIdx] ?? "auto";
+    store.applyOptimisticThreadPatch(thread.id, { runtimeMode: nextMode });
+    store.setToast("mode-dial", `MODE: ${nextMode.toUpperCase()}`, "#10B981", 1100);
     try {
       await client.setRuntimeMode(thread.id, nextMode);
-      store.setToast("mode-dial", `MODE: ${nextMode.toUpperCase()}`, "#10B981", 1100);
     } catch (err) {
       streamDeck.logger.error(`runtime mode update failed: ${String(err)}`);
       await dial.showAlert();
@@ -1844,9 +1956,15 @@ class UsageDialAction extends SingletonAction {
     store.stepUsageCard(ev.payload.ticks);
   }
 
-  override async onDialUp(ev: DialUpEvent): Promise<void> {
+  override async onDialDown(ev: DialDownEvent): Promise<void> {
+    pressTracker.markConsumed(ev.action.id);
     if (routeOverlayDialTapOrPress(ev.action)) return;
     await this.refreshUsage(ev.action);
+  }
+
+  override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
+    if (routeOverlayDialTapOrPress(ev.action)) return;
   }
 
   override async onTouchTap(ev: TouchTapEvent): Promise<void> {
@@ -1980,7 +2098,8 @@ class VoicePromptAction extends SingletonAction {
     routeOverlayDialRotate(ev);
   }
 
-  override onDialUp(ev: DialUpEvent): void {
+  override onDialDown(ev: DialDownEvent): void {
+    pressTracker.markConsumed(ev.action.id);
     if (routeOverlayDialTapOrPress(ev.action)) return;
     const cfg = this.settingsByAction.get(ev.action.id) ?? {};
     const deviceId = geometryForAction(ev.action).deviceId;
@@ -1989,6 +2108,11 @@ class VoicePromptAction extends SingletonAction {
       sendMode: cfg.sendMode === "queue" || cfg.sendMode === "steer" ? cfg.sendMode : "auto",
       usePostProcess: Boolean(cfg.usePostProcess)
     });
+  }
+
+  override onDialUp(ev: DialUpEvent): void {
+    if (pressTracker.consumeLongRelease(ev.action.id)) return;
+    if (routeOverlayDialTapOrPress(ev.action)) return;
   }
 
   override onTouchTap(ev: TouchTapEvent): void {
@@ -2058,39 +2182,77 @@ const modelDialAction = new ModelDialAction();
 const modeDialAction = new ModeEffortDialAction();
 const usageDialAction = new UsageDialAction();
 
+// Refresh touch-strip dials FIRST so panoramic overlays (approval details, diffs, questions)
+// land on the Stream Deck+ LCD ahead of secondary keycap updates.
 const allRefreshers = [
-  fleetAttention,
+  threadDialAction,
+  modelDialAction,
+  modeDialAction,
+  usageDialAction,
   approveAction,
   stopDenyAction,
+  fleetAttention,
   settlePinAction,
   newThreadAction,
   quickPromptAction,
   openThreadAction,
   snoozeSyncAction,
   threadSlotAction,
-  voicePromptAction,
-  threadDialAction,
-  modelDialAction,
-  modeDialAction,
-  usageDialAction
+  voicePromptAction
 ];
 
+const RENDER_COOLDOWN_MS = 16;
+let renderMicrotaskQueued = false;
 let renderTimer: NodeJS.Timeout | null = null;
-function scheduleRender(): void {
-  syncBackgroundData();
-  if (renderTimer) return;
-  renderTimer = setTimeout(() => {
+let lastRenderAt = 0;
+
+function flushRender(): void {
+  renderMicrotaskQueued = false;
+  if (renderTimer) {
+    clearTimeout(renderTimer);
     renderTimer = null;
+  }
+  lastRenderAt = Date.now();
+  flushGeometryCache = new Map();
+  flushFrameCache = new Map();
+  try {
     for (const actionInstance of allRefreshers) {
       actionInstance.refreshAll();
     }
-  }, 50);
+  } finally {
+    flushGeometryCache = null;
+    flushFrameCache = null;
+  }
+  syncBackgroundData();
 }
 
-store.subscribe(scheduleRender);
+function scheduleRender(deferMs = 0): void {
+  if (deferMs > 0) {
+    if (!renderMicrotaskQueued && !renderTimer) {
+      renderTimer = setTimeout(flushRender, deferMs);
+    }
+    return;
+  }
+  if (renderMicrotaskQueued) return;
+  const elapsed = Date.now() - lastRenderAt;
+  if (elapsed >= RENDER_COOLDOWN_MS) {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    renderMicrotaskQueued = true;
+    queueMicrotask(flushRender);
+    return;
+  }
+  if (!renderTimer) {
+    renderTimer = setTimeout(flushRender, Math.max(1, RENDER_COOLDOWN_MS - elapsed));
+  }
+}
+
+store.subscribe(() => scheduleRender());
 
 // Periodic refresh for relative countdowns (snooze expiry, usage reset timers)
-const clockTimer = setInterval(scheduleRender, 30_000);
+const clockTimer = setInterval(() => scheduleRender(), 30_000);
 clockTimer.unref();
 
 // Dismiss any active overlay on page/profile/folder transitions (e.g. swiping the Stream Deck+
@@ -2098,6 +2260,7 @@ clockTimer.unref();
 // willAppear/willDisappear events settles so visibleSlots and mixed pages never render out of sync.
 streamDeck.actions.onWillDisappear((ev) => {
   pressTracker.cancel(ev.action.id);
+  lastSentSvgByAction.delete(ev.action.id);
   const deviceId = ev.action.device?.id || "default";
   const ov = store.getOverlay(deviceId);
   if (ov.kind !== "none") {
@@ -2106,11 +2269,12 @@ streamDeck.actions.onWillDisappear((ev) => {
     }
     store.closeOverlay(deviceId);
   }
-  scheduleRender();
+  scheduleRender(20);
 });
 
-streamDeck.actions.onWillAppear(() => {
-  scheduleRender();
+streamDeck.actions.onWillAppear((ev) => {
+  lastSentSvgByAction.delete(ev.action.id);
+  scheduleRender(20);
 });
 
 for (const actionInstance of allRefreshers) {

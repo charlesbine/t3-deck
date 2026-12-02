@@ -13,6 +13,7 @@ import {
   handleOverlayDialTapOrPress,
   handleOverlayKeyPress,
   itemIndexForSlot,
+  overlayKeyNeedsLongPress,
   renderCompleteDeckSvgs,
   renderOverlayDialSvg,
   renderOverlayKeySvg,
@@ -1649,4 +1650,95 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
   const miniDeck = renderCompleteDeckSvgs(store, undefined, undefined, mini);
   assert.ok(miniDeck.keys[3]!.includes("FILES 1/1"));
   assert.ok(miniDeck.keys[3]!.includes("M src/bridge.py"));
+});
+
+test("approvals update UI optimistically before RPC resolves and fire immediately on keyDown on full decks", async () => {
+  const store = new T3Store();
+  store.setConnection("connected");
+  const t = makeThread({
+    id: "t-fast",
+    projectId: "p-1",
+    title: "Fast Approval",
+    pendingRuntimeRequest: { id: "req-fast", kind: "command", createdAt: "2026-12-02T10:00:00Z" }
+  });
+  store.applyShellSnapshot([{ id: "p-1", title: "deck", workspaceRoot: "/tmp/deck" }], [t], false);
+  store.applyThreadProjection("t-fast", {
+    runtimeRequests: [
+      {
+        id: "req-fast",
+        nodeId: "n1",
+        kind: "command",
+        status: "pending",
+        responseCapability: { type: "live" },
+        createdAt: "2026-12-02T10:00:00Z"
+      }
+    ],
+    turnItems: [
+      {
+        id: "ti-1",
+        type: "approval_request",
+        requestId: "req-fast",
+        requestKind: "command",
+        prompt: "echo hi\n" + "echo line\n".repeat(8)
+      }
+    ]
+  });
+
+  store.openApprovalOverlay("t-fast", 1);
+
+  // Full 4x2 Stream Deck+ has a dedicated Key 7 ALLOW ALL button, so ALL 8 approval buttons fire immediately on keyDown!
+  for (let row = 0; row < 2; row += 1) {
+    for (let col = 0; col < 4; col += 1) {
+      assert.equal(overlayKeyNeedsLongPress(store, col, row), false);
+    }
+  }
+  // Compact 3x2 Mini (6 keys, no slot 6) keeps hold-for-session on CONFIRM (slot 1)
+  const mini = geometryFromDevice({ id: "dev-mini-lp", type: 1, size: { columns: 3, rows: 2 } });
+  store.openApprovalOverlay("t-fast", 1, mini.deviceId);
+  assert.equal(overlayKeyNeedsLongPress(store, 1, 0, mini), true);
+  assert.equal(overlayKeyNeedsLongPress(store, 2, 0, mini), false);
+
+  // Dial 0 SVG stays byte-identical when scrolling Dial 2 (so SVG dedup cache skips Dial 0!)
+  const dial0Before = renderOverlayDialSvg(store, 0);
+  const dial1Before = renderOverlayDialSvg(store, 1);
+  store.scrollOverlay(2);
+  const dial0After = renderOverlayDialSvg(store, 0);
+  const dial1After = renderOverlayDialSvg(store, 1);
+  assert.equal(dial0Before, dial0After, "Dial 0 left identity panel stays unchanged across scroll");
+  assert.notEqual(dial1Before, dial1After, "Dial 1 right detail panel updates on scroll");
+
+  // Optimistic thread metadata patches reflect immediately
+  store.applyOptimisticThreadPatch("t-fast", { runtimeMode: "full-access", interactionMode: "plan" });
+  assert.equal(store.getThreadById("t-fast")?.runtimeMode, "full-access");
+  assert.equal(store.getThreadById("t-fast")?.interactionMode, "plan");
+
+  // Optimistic approval: overlay closes & toast appears BEFORE approveRequest promise resolves!
+  let resolveRpc!: () => void;
+  const rpcDone = new Promise<void>((r) => {
+    resolveRpc = r;
+  });
+  const cb: SurfaceDispatchCallbacks = {
+    approveRequest: async () => rpcDone,
+    respondToUserInput: async () => {},
+    dismissUserInput: async () => {},
+    sendPrompt: async () => {},
+    snoozeThreadUntil: async () => {},
+    unsnoozeThread: async () => {},
+    settleToggle: async () => {},
+    pinToggle: async () => {},
+    markThreadUnread: async () => {},
+    interruptOrStop: async () => {},
+    createAndOpenThread: async () => {},
+    openThread: () => {},
+    openUrl: () => {},
+    resync: async () => {}
+  };
+
+  const pendingPress = handleOverlayKeyPress(store, 1, 0, false, cb);
+  assert.equal(store.getOverlay().kind, "none", "overlay closes immediately before RPC ack");
+  assert.equal(store.getToast("approve")?.label, "APPROVED");
+  assert.equal(store.getPendingApprovalQueue().length, 0);
+
+  resolveRpc();
+  await pendingPress;
 });

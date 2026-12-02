@@ -42,7 +42,7 @@ import type {
   UsageWindow
 } from "./types.js";
 
-const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif";
+const FONT = "'Helvetica Neue', Arial, sans-serif";
 const MONO = "Menlo, Monaco, monospace";
 
 export const CATEGORY_THEME: Record<
@@ -104,7 +104,8 @@ export function wrapLines(text: string, maxChars: number, maxLines: number): str
 }
 
 export function svgDataUri(svg: string): string {
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  const compact = svg.replace(/<!--[\s\S]*?-->/g, "").replace(/>\s+</g, "><").trim();
+  return `data:image/svg+xml;base64,${Buffer.from(compact).toString("base64")}`;
 }
 
 function keyShell(
@@ -915,6 +916,10 @@ export interface PanoramicFrame {
   bgTop: string;
   bgBottom: string;
   inner: string;
+  /** Optional viewport-pruned left slice (x = 0..400) so Dial 0 skips right-panel SVG work & caches across scrolls. */
+  leftInner?: string;
+  /** Optional viewport-pruned right slice (x = 400..1600) so Dials 1–3 skip left-panel SVG work. */
+  rightInner?: string;
 }
 
 /**
@@ -933,7 +938,7 @@ export function slicePanoramicFrame(
   const clamped = Math.max(0, Math.min(safeCols - 1, col));
   const vx = clamped * 400;
   const rightExtension =
-    totalW > 1600
+    totalW > 1600 && clamped >= 4
       ? `<line x1="1600" y1="22" x2="1600" y2="178" stroke="${frame.accent}" stroke-opacity="0.32" stroke-width="2"/>
          ${
            extraRightInner ??
@@ -942,6 +947,14 @@ export function slicePanoramicFrame(
             <text x="1632" y="150" font-family="${FONT}" font-size="15" font-weight="600" fill="#94A3B8">Use keys above or press BACK to return</text>`
          }`
       : "";
+  const body =
+    clamped >= 4
+      ? rightExtension
+      : clamped === 0 && frame.leftInner
+        ? frame.leftInner
+        : clamped >= 1 && frame.rightInner
+          ? frame.rightInner
+          : frame.inner;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="${vx} 0 400 200">
   <defs>
     <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
@@ -951,8 +964,7 @@ export function slicePanoramicFrame(
   </defs>
   <rect x="4" y="4" width="${totalW - 8}" height="192" rx="16" fill="url(#pbg)" stroke="${frame.accent}" stroke-opacity="0.7" stroke-width="3"/>
   <rect x="24" y="4" width="${totalW - 48}" height="5" rx="2.5" fill="${frame.accent}" opacity="0.95"/>
-  ${frame.inner}
-  ${rightExtension}
+  ${body}
 </svg>`;
 }
 
@@ -1304,9 +1316,11 @@ export function renderApprovalPanoramicFrame(
   }
 
   // ---- 2. Right Panoramic Detail Box (x = 412..1578, w = 1166, y = 16..154, h = 138) ----
-  const clipDefs: string[] = [
+  const leftClipDefs: string[] = [
     `<clipPath id="apr-left-clip"><rect x="18" y="48" width="374" height="106"/></clipPath>`,
-    `<clipPath id="apr-left-branch-clip"><rect x="20" y="154" width="372" height="32"/></clipPath>`,
+    `<clipPath id="apr-left-branch-clip"><rect x="20" y="154" width="372" height="32"/></clipPath>`
+  ];
+  const clipDefs: string[] = [
     `<clipPath id="apr-box-clip"><rect x="414" y="18" width="1162" height="134" rx="10"/></clipPath>`
   ];
 
@@ -1706,12 +1720,12 @@ export function renderApprovalPanoramicFrame(
           ? `Relative to ${item.projectName} · ${item.branch}`
           : `Relative to ${item.projectName}`;
     } else {
-      footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+      footerLeftText = "APPROVE or ALLOW ALL above";
     }
   } else if (item.responseCapability === "not_resumable") {
     footerLeftText = "Provider process stopped — press OPEN IN T3 to restart";
   } else {
-    footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+    footerLeftText = "APPROVE or ALLOW ALL above";
   }
 
   const leftFooterAvailPx = Math.max(120, rightZoneStart - 414);
@@ -1720,14 +1734,7 @@ export function renderApprovalPanoramicFrame(
     `<clipPath id="apr-footer-left-clip"><rect x="414" y="160" width="${leftFooterAvailPx}" height="28"/></clipPath>`
   );
 
-  return {
-    accent,
-    bgTop,
-    bgBottom,
-    inner: `
-      <defs>${clipDefs.join("")}</defs>
-
-      <!-- Left identity panel (x=20..392, aligned with Dial 1 seam at x=400) -->
+  const leftBodySvg = `
       <circle cx="30" cy="31" r="7" fill="${accent}"/>
       <text x="45" y="38" font-family="${FONT}" font-size="17" font-weight="800" fill="${accent}" letter-spacing="0.6">${escXml(truncate(kindLabel, 17))}</text>
       <rect x="${posPillX}" y="17" width="${posPillW}" height="28" rx="8" fill="#0F172A" stroke="${accent}" stroke-opacity="0.55" stroke-width="1.5"/>
@@ -1739,19 +1746,25 @@ export function renderApprovalPanoramicFrame(
       <rect x="20" y="156" width="${projPillW}" height="28" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
       <text x="${20 + projPillW / 2}" y="175" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" fill="#F1F5F9">${escXml(projLabel)}</text>
       ${branchSvg}
-
-      <!-- Dial 1 seam divider -->
       <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
+  `;
 
-      <!-- Right panoramic detail box (x=412..1578, w=1166, h=138) -->
+  const rightBodySvg = `
+      <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
       <rect x="412" y="16" width="1166" height="138" rx="12" fill="#070A10" stroke="${accent}" stroke-opacity="${danger ? "0.78" : "0.42"}" stroke-width="2"/>
       ${detailBoxBodySvg}
-
-      <!-- Bottom context and scroll/action legend -->
       <text x="414" y="179" font-family="${FONT}" font-size="14.5" font-weight="600" fill="${danger ? "#FDA4AF" : "#CBD5E1"}" clip-path="url(#apr-footer-left-clip)">${escXml(truncate(footerLeftText, leftFooterMaxChars))}</text>
       ${scrollPillSvg}
       <text x="1576" y="179" text-anchor="end" font-family="${FONT}" font-size="13" font-weight="800" fill="${accent}">${escXml(legendText)}</text>
-    `
+  `;
+
+  return {
+    accent,
+    bgTop,
+    bgBottom,
+    leftInner: `<defs>${leftClipDefs.join("")}</defs>${leftBodySvg}`,
+    rightInner: `<defs>${clipDefs.join("")}</defs>${rightBodySvg}`,
+    inner: `<defs>${leftClipDefs.join("")}${clipDefs.join("")}</defs>${leftBodySvg}${rightBodySvg}`
   };
 }
 
