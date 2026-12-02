@@ -520,6 +520,9 @@ export class T3Store {
   private threads = new Map<string, ThreadShell>();
   private projections = new Map<string, { requestKey: string; payload: ThreadProjectionPayload }>();
   private turnItemDetailFetched = new Set<string>();
+  private approvalQueueVersion = 0;
+  private approvalQueueCache: { version: number; items: PendingApprovalItem[] } | null = null;
+  private questionQueueCache: { version: number; items: PendingQuestionItem[] } | null = null;
   private providers: ServerProvider[] = [];
   private favorites: ModelFavorite[] = [];
   private providerModelPreferences: Record<string, ProviderModelPreference> = {};
@@ -667,6 +670,7 @@ export class T3Store {
       for (const project of projects) {
         this.projects.set(project.id, project);
       }
+      this.approvalQueueVersion += 1;
       this.emit();
       return;
     }
@@ -683,6 +687,7 @@ export class T3Store {
         this.threads.set(thread.id, thread);
       }
     }
+    this.approvalQueueVersion += 1;
 
     // Snap initial focus to the thread currently open / most recently visited in T3 Code
     const mostRecent = this.findMostRecentlyVisitedThread();
@@ -701,11 +706,13 @@ export class T3Store {
     } else {
       this.projects.set(project.id, project);
     }
+    this.approvalQueueVersion += 1;
     this.emit();
   }
 
   applyProjectRemoved(projectId: string): void {
     this.projects.delete(projectId);
+    this.approvalQueueVersion += 1;
     this.emit();
   }
 
@@ -747,6 +754,7 @@ export class T3Store {
         }
       }
     }
+    this.approvalQueueVersion += 1;
     this.ensureValidFocus();
     this.reconcileOverlayAfterUpdate();
     this.emit();
@@ -769,6 +777,7 @@ export class T3Store {
   applyThreadRemoved(threadId: string): void {
     this.threads.delete(threadId);
     this.projections.delete(threadId);
+    this.approvalQueueVersion += 1;
     this.ensureValidFocus();
     this.reconcileOverlayAfterUpdate();
     this.emit();
@@ -1430,6 +1439,7 @@ export class T3Store {
       };
     }
     this.projections.set(threadId, { requestKey, payload });
+    this.approvalQueueVersion += 1;
     this.reconcileOverlayAfterUpdate();
     this.emit();
   }
@@ -1476,6 +1486,7 @@ export class T3Store {
         turnItems: nextItems
       }
     });
+    this.approvalQueueVersion += 1;
     this.emit();
   }
 
@@ -1508,6 +1519,9 @@ export class T3Store {
    * (including multiple simultaneous pending requests within one parent thread).
    */
   getPendingApprovalQueue(): PendingApprovalItem[] {
+    if (this.approvalQueueCache && this.approvalQueueCache.version === this.approvalQueueVersion) {
+      return this.approvalQueueCache.items;
+    }
     const items: PendingApprovalItem[] = [];
     const seen = new Set<string>();
 
@@ -1737,23 +1751,29 @@ export class T3Store {
     }
 
     // Oldest waiting request first (FIFO triage), tie-break by id
-    return items.sort((a, b) => {
+    items.sort((a, b) => {
       const ta = Date.parse(a.createdAt) || 0;
       const tb = Date.parse(b.createdAt) || 0;
       if (ta !== tb) return ta - tb;
       return a.requestId.localeCompare(b.requestId);
     });
+    this.approvalQueueCache = { version: this.approvalQueueVersion, items };
+    return items;
   }
 
   /**
    * Flattened queue of every pending multiple-choice user_input question across all threads.
    */
   getPendingQuestionQueue(): PendingQuestionItem[] {
+    if (this.questionQueueCache && this.questionQueueCache.version === this.approvalQueueVersion) {
+      return this.questionQueueCache.items;
+    }
     const items: PendingQuestionItem[] = [];
     const seen = new Set<string>();
 
     for (const thread of this.getAllThreads()) {
-      const cached = this.projections.get(thread.id)?.payload;
+      const cachedEntry = this.projections.get(thread.id);
+      const cached = cachedEntry?.payload;
       const projectName = this.getProjectName(thread.projectId);
       const parentTitle = this.resolveParentTitle(thread);
       const isAppSubagent = Boolean(thread.lineage?.parentThreadId);
@@ -1771,8 +1791,14 @@ export class T3Store {
 
           const turnItem = [...(cached.turnItems ?? [])]
             .reverse()
-            .find((it) => it.type === "user_input_request" && it.requestId === req.id);
+            .find(
+              (it) =>
+                (it.type === "user_input_request" && it.requestId === req.id) ||
+                (it.type === "secret_request" && (it.id === req.id || it.requestId === req.id))
+            );
           const nativeSub = subagentByNode.get(req.nodeId);
+          const isSecret =
+            turnItem?.type === "secret_request" || req.id.includes("secret-request");
 
           items.push({
             threadId: thread.id,
@@ -1782,20 +1808,44 @@ export class T3Store {
             projectName,
             subagentTitle: nativeSub?.title || (isAppSubagent ? thread.title : undefined),
             parentThreadTitle: nativeSub ? thread.title : parentTitle,
+            inputKind: isSecret ? "secret" : "question",
+            secretLabel: isSecret ? (turnItem?.label || turnItem?.title || undefined) : undefined,
+            secretReason: isSecret ? (turnItem?.reason || undefined) : undefined,
+            secretDelivery: isSecret ? (turnItem?.delivery || undefined) : undefined,
             questions: turnItem?.questions ?? [],
             dismissible:
-              turnItem?.responseMode === "message" || req.responseCapability?.type === "message",
-            detailsLoaded: Boolean(turnItem?.questions)
+              !isSecret &&
+              (turnItem?.responseMode === "message" || req.responseCapability?.type === "message"),
+            detailsLoaded: true
           });
         }
-        continue;
       }
 
       if (isQuestionRequest(thread) && thread.pendingRuntimeRequest) {
         const req = thread.pendingRuntimeRequest;
         const key = `${thread.id}::${req.id}`;
         if (seen.has(key)) continue;
+        // Skip if projection explicitly marks this exact runtime request as already resolved
+        if (cached?.runtimeRequests?.some((r) => r.id === req.id && r.status !== "pending")) {
+          continue;
+        }
         seen.add(key);
+
+        // T3 Code represents `request_secret` as `pendingRuntimeRequest.kind = "user_input"` with
+        // a matching `secret_request` turnItem (and `runtimeRequests: []`) in the thread projection.
+        const matchingItem = cached?.turnItems
+          ? [...cached.turnItems]
+              .reverse()
+              .find(
+                (it) =>
+                  it.id === req.id ||
+                  it.requestId === req.id ||
+                  (it.type === "secret_request" && it.secretStatus === "pending")
+              )
+          : undefined;
+        const isSecret =
+          matchingItem?.type === "secret_request" || req.id.includes("secret-request");
+
         items.push({
           threadId: thread.id,
           requestId: req.id,
@@ -1804,19 +1854,53 @@ export class T3Store {
           projectName,
           subagentTitle: isAppSubagent ? thread.title : undefined,
           parentThreadTitle: parentTitle,
-          questions: [],
-          dismissible: false,
-          detailsLoaded: false
+          inputKind: isSecret ? "secret" : "question",
+          secretLabel: isSecret
+            ? (matchingItem?.label || matchingItem?.title || undefined)
+            : undefined,
+          secretReason: isSecret ? (matchingItem?.reason || undefined) : undefined,
+          secretDelivery: isSecret ? (matchingItem?.delivery || undefined) : undefined,
+          questions: matchingItem?.questions ?? [],
+          dismissible: !isSecret && matchingItem?.responseMode === "message",
+          detailsLoaded: Boolean(cachedEntry && (cachedEntry.requestKey === req.id || matchingItem))
         });
       }
     }
 
-    return items.sort((a, b) => {
+    items.sort((a, b) => {
       const ta = Date.parse(a.createdAt) || 0;
       const tb = Date.parse(b.createdAt) || 0;
       if (ta !== tb) return ta - tb;
       return a.requestId.localeCompare(b.requestId);
     });
+    this.questionQueueCache = { version: this.approvalQueueVersion, items };
+    return items;
+  }
+
+  /**
+   * Optimistically patches mutable metadata on a local ThreadShell so dial turns and button
+   * presses reflect on the Stream Deck immediately before the server WebSocket event arrives.
+   */
+  applyOptimisticThreadPatch(
+    threadId: string,
+    patch: Partial<
+      Pick<
+        ThreadShell,
+        | "runtimeMode"
+        | "interactionMode"
+        | "modelSelection"
+        | "snoozedUntil"
+        | "settledOverride"
+        | "settledAt"
+        | "pinnedAt"
+      >
+    >
+  ): void {
+    const existing = this.threads.get(threadId);
+    if (!existing) return;
+    this.threads.set(threadId, { ...existing, ...patch });
+    this.approvalQueueVersion += 1;
+    this.emit();
   }
 
   // ---- Panoramic Overlay / Submenu State Machine (Per-Device) ----
@@ -2472,6 +2556,7 @@ export class T3Store {
         payload: { ...cached.payload, runtimeRequests: updatedReqs }
       });
     }
+    this.approvalQueueVersion += 1;
     this.reconcileOverlayAfterUpdate();
     this.emit();
   }

@@ -42,7 +42,7 @@ import type {
   UsageWindow
 } from "./types.js";
 
-const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif";
+const FONT = "'Helvetica Neue', Arial, sans-serif";
 const MONO = "Menlo, Monaco, monospace";
 
 export const CATEGORY_THEME: Record<
@@ -104,7 +104,8 @@ export function wrapLines(text: string, maxChars: number, maxLines: number): str
 }
 
 export function svgDataUri(svg: string): string {
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  const compact = svg.replace(/<!--[\s\S]*?-->/g, "").replace(/>\s+</g, "><").trim();
+  return `data:image/svg+xml;base64,${Buffer.from(compact).toString("base64")}`;
 }
 
 function keyShell(
@@ -242,6 +243,23 @@ export function renderApproveKey(
   }
 
   if (approvalThread && isQuestionRequest(approvalThread)) {
+    const isSecret = Boolean(approvalThread.pendingRuntimeRequest?.id.includes("secret-request"));
+    if (isSecret) {
+      return keyShell(
+        "#F59E0B",
+        "#321A0A",
+        "#120A05",
+        `
+        <text x="72" y="29" text-anchor="middle" font-family="${FONT}" font-size="11" font-weight="800" fill="#FDE68A" letter-spacing="0.8">SECRET REQ</text>
+        <circle cx="72" cy="64" r="24" fill="#F59E0B" opacity="0.2" stroke="#FBBF24" stroke-width="2.5"/>
+        <rect x="61" y="61" width="22" height="16" rx="4" fill="none" stroke="#FEF3C7" stroke-width="3"/>
+        <path d="M66 61v-5a6 6 0 0 1 12 0v5" fill="none" stroke="#FEF3C7" stroke-width="3" stroke-linecap="round"/>
+        <text x="72" y="110" text-anchor="middle" font-family="${FONT}" font-size="15" font-weight="800" fill="#FFFFFF">SECRET</text>
+        <text x="72" y="128" text-anchor="middle" font-family="${FONT}" font-size="10" font-weight="600" fill="#FCD34D">${escXml(truncate(approvalThread.title, 15))}</text>
+      `,
+        true
+      );
+    }
     return keyShell(
       "#C084FC",
       "#2D1248",
@@ -915,6 +933,10 @@ export interface PanoramicFrame {
   bgTop: string;
   bgBottom: string;
   inner: string;
+  /** Optional viewport-pruned left slice (x = 0..400) so Dial 0 skips right-panel SVG work & caches across scrolls. */
+  leftInner?: string;
+  /** Optional viewport-pruned right slice (x = 400..1600) so Dials 1–3 skip left-panel SVG work. */
+  rightInner?: string;
 }
 
 /**
@@ -933,7 +955,7 @@ export function slicePanoramicFrame(
   const clamped = Math.max(0, Math.min(safeCols - 1, col));
   const vx = clamped * 400;
   const rightExtension =
-    totalW > 1600
+    totalW > 1600 && clamped >= 4
       ? `<line x1="1600" y1="22" x2="1600" y2="178" stroke="${frame.accent}" stroke-opacity="0.32" stroke-width="2"/>
          ${
            extraRightInner ??
@@ -942,6 +964,14 @@ export function slicePanoramicFrame(
             <text x="1632" y="150" font-family="${FONT}" font-size="15" font-weight="600" fill="#94A3B8">Use keys above or press BACK to return</text>`
          }`
       : "";
+  const body =
+    clamped >= 4
+      ? rightExtension
+      : clamped === 0 && frame.leftInner
+        ? frame.leftInner
+        : clamped >= 1 && frame.rightInner
+          ? frame.rightInner
+          : frame.inner;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="${vx} 0 400 200">
   <defs>
     <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
@@ -951,8 +981,7 @@ export function slicePanoramicFrame(
   </defs>
   <rect x="4" y="4" width="${totalW - 8}" height="192" rx="16" fill="url(#pbg)" stroke="${frame.accent}" stroke-opacity="0.7" stroke-width="3"/>
   <rect x="24" y="4" width="${totalW - 48}" height="5" rx="2.5" fill="${frame.accent}" opacity="0.95"/>
-  ${frame.inner}
-  ${rightExtension}
+  ${body}
 </svg>`;
 }
 
@@ -1304,9 +1333,11 @@ export function renderApprovalPanoramicFrame(
   }
 
   // ---- 2. Right Panoramic Detail Box (x = 412..1578, w = 1166, y = 16..154, h = 138) ----
-  const clipDefs: string[] = [
+  const leftClipDefs: string[] = [
     `<clipPath id="apr-left-clip"><rect x="18" y="48" width="374" height="106"/></clipPath>`,
-    `<clipPath id="apr-left-branch-clip"><rect x="20" y="154" width="372" height="32"/></clipPath>`,
+    `<clipPath id="apr-left-branch-clip"><rect x="20" y="154" width="372" height="32"/></clipPath>`
+  ];
+  const clipDefs: string[] = [
     `<clipPath id="apr-box-clip"><rect x="414" y="18" width="1162" height="134" rx="10"/></clipPath>`
   ];
 
@@ -1706,12 +1737,12 @@ export function renderApprovalPanoramicFrame(
           ? `Relative to ${item.projectName} · ${item.branch}`
           : `Relative to ${item.projectName}`;
     } else {
-      footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+      footerLeftText = "APPROVE or ALLOW ALL above";
     }
   } else if (item.responseCapability === "not_resumable") {
     footerLeftText = "Provider process stopped — press OPEN IN T3 to restart";
   } else {
-    footerLeftText = "CONFIRM above · HOLD APPROVE for session";
+    footerLeftText = "APPROVE or ALLOW ALL above";
   }
 
   const leftFooterAvailPx = Math.max(120, rightZoneStart - 414);
@@ -1720,14 +1751,7 @@ export function renderApprovalPanoramicFrame(
     `<clipPath id="apr-footer-left-clip"><rect x="414" y="160" width="${leftFooterAvailPx}" height="28"/></clipPath>`
   );
 
-  return {
-    accent,
-    bgTop,
-    bgBottom,
-    inner: `
-      <defs>${clipDefs.join("")}</defs>
-
-      <!-- Left identity panel (x=20..392, aligned with Dial 1 seam at x=400) -->
+  const leftBodySvg = `
       <circle cx="30" cy="31" r="7" fill="${accent}"/>
       <text x="45" y="38" font-family="${FONT}" font-size="17" font-weight="800" fill="${accent}" letter-spacing="0.6">${escXml(truncate(kindLabel, 17))}</text>
       <rect x="${posPillX}" y="17" width="${posPillW}" height="28" rx="8" fill="#0F172A" stroke="${accent}" stroke-opacity="0.55" stroke-width="1.5"/>
@@ -1739,19 +1763,25 @@ export function renderApprovalPanoramicFrame(
       <rect x="20" y="156" width="${projPillW}" height="28" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
       <text x="${20 + projPillW / 2}" y="175" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" fill="#F1F5F9">${escXml(projLabel)}</text>
       ${branchSvg}
-
-      <!-- Dial 1 seam divider -->
       <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
+  `;
 
-      <!-- Right panoramic detail box (x=412..1578, w=1166, h=138) -->
+  const rightBodySvg = `
+      <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
       <rect x="412" y="16" width="1166" height="138" rx="12" fill="#070A10" stroke="${accent}" stroke-opacity="${danger ? "0.78" : "0.42"}" stroke-width="2"/>
       ${detailBoxBodySvg}
-
-      <!-- Bottom context and scroll/action legend -->
       <text x="414" y="179" font-family="${FONT}" font-size="14.5" font-weight="600" fill="${danger ? "#FDA4AF" : "#CBD5E1"}" clip-path="url(#apr-footer-left-clip)">${escXml(truncate(footerLeftText, leftFooterMaxChars))}</text>
       ${scrollPillSvg}
       <text x="1576" y="179" text-anchor="end" font-family="${FONT}" font-size="13" font-weight="800" fill="${accent}">${escXml(legendText)}</text>
-    `
+  `;
+
+  return {
+    accent,
+    bgTop,
+    bgBottom,
+    leftInner: `<defs>${leftClipDefs.join("")}</defs>${leftBodySvg}`,
+    rightInner: `<defs>${clipDefs.join("")}</defs>${rightBodySvg}`,
+    inner: `<defs>${leftClipDefs.join("")}${clipDefs.join("")}</defs>${leftBodySvg}${rightBodySvg}`
   };
 }
 
@@ -1772,8 +1802,78 @@ export function renderQuestionPanoramicFrame(
     };
   }
 
-  const question = item.questions[questionIndex];
   const actorTitle = item.subagentTitle || item.threadTitle;
+
+  if (item.inputKind === "secret") {
+    const accent = "#F59E0B";
+    const bgTop = "#2D1A08";
+    const bgBottom = "#110B05";
+    const posText = `${Math.max(1, queueIndex + 1)}/${Math.max(1, queueTotal)}`;
+    const posPillW = Math.max(58, Math.ceil(posText.length * 10.5 + 24));
+    const posPillX = 390 - posPillW;
+    const titleLines = wrapTitleWithEllipsis(actorTitle, 26, 2);
+    const projLabel = truncate(item.projectName, 16);
+    const projPillW = Math.min(184, Math.max(58, Math.ceil(projLabel.length * 9.6 + 24)));
+
+    const deliveryTag = item.secretDelivery
+      ? `SECRET · ${item.secretDelivery.toUpperCase()}`
+      : "SECRET";
+    const tagW = Math.max(76, Math.ceil(deliveryTag.length * 8.4 + 22));
+    const labelText =
+      item.secretLabel || (item.detailsLoaded ? "Secret required in T3 Code" : "Loading secret request…");
+    const reasonLines = item.secretReason
+      ? wrapTitleWithEllipsis(item.secretReason, 86, 2)
+      : [item.detailsLoaded ? "Enter this credential securely in the T3 Code desktop prompt." : "Fetching request details from T3 Code…"];
+
+    const leftDefs = `<clipPath id="sec-left-clip"><rect x="18" y="48" width="374" height="104"/></clipPath>`;
+    const rightDefs = `<clipPath id="sec-box-clip"><rect x="414" y="18" width="1162" height="134" rx="10"/></clipPath>`;
+
+    const leftBody = `
+      <rect x="22" y="26" width="14" height="11" rx="2.5" fill="none" stroke="${accent}" stroke-width="2.2"/>
+      <path d="M25 26v-3.5a4 4 0 0 1 8 0V26" fill="none" stroke="${accent}" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="45" y="38" font-family="${FONT}" font-size="17" font-weight="800" fill="${accent}" letter-spacing="0.6">SECRET INPUT</text>
+      <rect x="${posPillX}" y="17" width="${posPillW}" height="28" rx="8" fill="#0F172A" stroke="${accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+      <text x="${posPillX + posPillW / 2}" y="36" text-anchor="middle" font-family="${MONO}" font-size="15.5" font-weight="800" fill="#FFFFFF">${posText}</text>
+      <g clip-path="url(#sec-left-clip)">
+        ${
+          titleLines.length === 1
+            ? `<text x="20" y="108" font-family="${FONT}" font-size="24" font-weight="800" fill="#FFFFFF">${escXml(titleLines[0] ?? "")}</text>`
+            : `<text x="20" y="92" font-family="${FONT}" font-size="22" font-weight="800" fill="#FFFFFF">${escXml(titleLines[0] ?? "")}</text>
+               <text x="20" y="122" font-family="${FONT}" font-size="22" font-weight="700" fill="#E2E8F0">${escXml(titleLines[1] ?? "")}</text>`
+        }
+      </g>
+      <rect x="20" y="156" width="${projPillW}" height="28" rx="7" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
+      <text x="${20 + projPillW / 2}" y="175" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" fill="#F1F5F9">${escXml(projLabel)}</text>
+      <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
+    `;
+
+    const rightBody = `
+      <line x1="400" y1="18" x2="400" y2="182" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
+      <rect x="412" y="16" width="1166" height="138" rx="12" fill="#070A10" stroke="${accent}" stroke-opacity="0.5" stroke-width="2"/>
+      <g clip-path="url(#sec-box-clip)">
+        <rect x="432" y="32" width="${tagW}" height="28" rx="7" fill="#451A03" stroke="${accent}" stroke-width="1.3"/>
+        <text x="${432 + tagW / 2}" y="50.5" text-anchor="middle" font-family="${FONT}" font-size="12.5" font-weight="800" fill="#FCD34D">${escXml(deliveryTag)}</text>
+        <text x="${432 + tagW + 14}" y="54" font-family="${FONT}" font-size="25" font-weight="800" fill="#FFFFFF">${escXml(truncate(labelText, 46))}</text>
+        <rect x="1376" y="31" width="184" height="32" rx="8" fill="#0B3B59" stroke="#38BDF8" stroke-width="1.6"/>
+        <text x="1468" y="52" text-anchor="middle" font-family="${FONT}" font-size="14" font-weight="800" fill="#FFFFFF">OPEN IN T3</text>
+        <text x="432" y="96" font-family="${FONT}" font-size="18.5" font-weight="600" fill="#CBD5E1">${escXml(reasonLines[0] ?? "")}</text>
+        ${reasonLines[1] ? `<text x="432" y="124" font-family="${FONT}" font-size="18.5" font-weight="600" fill="#94A3B8">${escXml(reasonLines[1])}</text>` : ""}
+      </g>
+      <text x="414" y="179" font-family="${FONT}" font-size="14.5" font-weight="600" fill="#CBD5E1">Secrets must be entered securely in T3 Code Desktop</text>
+      <text x="1576" y="179" text-anchor="end" font-family="${FONT}" font-size="13" font-weight="800" fill="${accent}">${queueTotal > 1 ? "DIAL 1: NEXT · " : ""}TAP STRIP OR OPEN IN T3 ABOVE</text>
+    `;
+
+    return {
+      accent,
+      bgTop,
+      bgBottom,
+      leftInner: `<defs>${leftDefs}</defs>${leftBody}`,
+      rightInner: `<defs>${rightDefs}</defs>${rightBody}`,
+      inner: `<defs>${leftDefs}${rightDefs}</defs>${leftBody}${rightBody}`
+    };
+  }
+
+  const question = item.questions[questionIndex];
   const qBadge =
     item.questions.length > 1
       ? `Q${questionIndex + 1}/${item.questions.length}`
@@ -1784,27 +1884,40 @@ export function renderQuestionPanoramicFrame(
   const options = question?.options ?? [];
   const pageOptions = options.slice(optionPage * 4, optionPage * 4 + 4);
 
-  const cardsSvg = [0, 1, 2, 3]
-    .map((slot) => {
-      const opt = pageOptions[slot];
-      const x = 14 + slot * 400;
-      const w = 372;
-      if (!opt) {
-        return `<rect x="${x}" y="94" width="${w}" height="88" rx="12" fill="#0B0E17" stroke="#1E293B" stroke-width="1.5"/>`;
-      }
-      const selected = selectedLabels.includes(opt.label);
-      const border = selected ? "#34D399" : "#A855F7";
-      const fill = selected ? "#0A2B22" : "#160D29";
-      const num = optionPage * 4 + slot + 1;
-      return `
+  const cardsSvg =
+    options.length === 0
+      ? `
+        <rect x="24" y="94" width="1552" height="84" rx="12" fill="#0B0E17" stroke="#A855F7" stroke-opacity="0.45" stroke-width="1.8"/>
+        <text x="46" y="132" font-family="${FONT}" font-size="21" font-weight="700" fill="#E2E8F0">${
+          item.detailsLoaded
+            ? "Free-text input required in T3 Code Desktop"
+            : "Fetching question details from T3 Code…"
+        }</text>
+        <text x="46" y="160" font-family="${FONT}" font-size="15" font-weight="600" fill="#94A3B8">Tap the touch strip or press TYPE IN T3 above to jump straight to this prompt</text>
+        <rect x="1376" y="116" width="180" height="40" rx="10" fill="#0B3B59" stroke="#38BDF8" stroke-width="1.8"/>
+        <text x="1466" y="142" text-anchor="middle" font-family="${FONT}" font-size="16" font-weight="800" fill="#FFFFFF">OPEN IN T3</text>
+      `
+      : [0, 1, 2, 3]
+          .map((slot) => {
+            const opt = pageOptions[slot];
+            const x = 14 + slot * 400;
+            const w = 372;
+            if (!opt) {
+              return `<rect x="${x}" y="94" width="${w}" height="88" rx="12" fill="#0B0E17" stroke="#1E293B" stroke-width="1.5"/>`;
+            }
+            const selected = selectedLabels.includes(opt.label);
+            const border = selected ? "#34D399" : "#A855F7";
+            const fill = selected ? "#0A2B22" : "#160D29";
+            const num = optionPage * 4 + slot + 1;
+            return `
         <rect x="${x}" y="94" width="${w}" height="88" rx="12" fill="${fill}" stroke="${border}" stroke-opacity="${selected ? "0.95" : "0.55"}" stroke-width="${selected ? "2.5" : "1.8"}"/>
         <rect x="${x + 14}" y="108" width="28" height="28" rx="7" fill="${selected ? "#10B981" : "#7E22CE"}"/>
         <text x="${x + 28}" y="128" text-anchor="middle" font-family="${MONO}" font-size="16" font-weight="800" fill="#FFFFFF">${selected ? "✓" : num}</text>
         <text x="${x + 52}" y="129" font-family="${FONT}" font-size="20" font-weight="800" fill="#FFFFFF">${escXml(truncate(opt.label, 24))}</text>
         <text x="${x + 16}" y="164" font-family="${FONT}" font-size="15" font-weight="600" fill="#CBD5E1">${escXml(truncate(opt.description || "Tap strip or key above to choose", 39))}</text>
       `;
-    })
-    .join("");
+          })
+          .join("");
 
   return {
     accent: "#C084FC",
@@ -1819,7 +1932,9 @@ export function renderQuestionPanoramicFrame(
         question?.multiSelect
           ? `<rect x="1430" y="19" width="146" height="28" rx="8" fill="#064E3B" stroke="#34D399"/>
              <text x="1503" y="38" text-anchor="middle" font-family="${FONT}" font-size="13" font-weight="800" fill="#6EE7B7">MULTI-SELECT</text>`
-          : `<text x="1574" y="39" text-anchor="end" font-family="${FONT}" font-size="14" font-weight="700" fill="#D8B4FE">TAP OPTION ON STRIP OR KEY ABOVE</text>`
+          : `<text x="1574" y="39" text-anchor="end" font-family="${FONT}" font-size="14" font-weight="700" fill="#D8B4FE">${
+              options.length === 0 ? "TAP STRIP OR TYPE IN T3 ABOVE" : "TAP OPTION ON STRIP OR KEY ABOVE"
+            }</text>`
       }
 
       <text x="24" y="79" font-family="${FONT}" font-size="24" font-weight="800" fill="#FFFFFF">${escXml(truncate(questionText, 96))}</text>

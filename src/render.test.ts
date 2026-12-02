@@ -18,11 +18,12 @@ import {
   renderFullPanoramicSvg,
   renderModeEffortDialCanvas,
   renderModelDialCanvas,
+  renderQuestionPanoramicFrame,
   renderThreadDialCanvas,
   renderUsageDialCanvas,
   wrapLines
 } from "./render.js";
-import type { PendingApprovalItem, ThreadShell } from "./types.js";
+import type { PendingApprovalItem, PendingQuestionItem, ThreadShell } from "./types.js";
 
 const sampleThread: ThreadShell = {
   id: "t-1",
@@ -366,4 +367,59 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
   assert.ok(!/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/.test(cmdSvg));
   const cmdEnd = renderApprovalPanoramicFrame(longCmdItem, 0, 1, 99);
   assert.ok(cmdEnd.inner.includes("step-11"));
+});
+
+test("renderQuestionPanoramicFrame and renderApproveKey render secret inputs and free-text questions cleanly", () => {
+  const secretThread: ThreadShell = {
+    ...sampleThread,
+    status: "waiting_input",
+    pendingRuntimeRequest: {
+      id: "turn-item:secret-request:sec-42",
+      kind: "user_input",
+      createdAt: "2026-12-02T16:51:04Z"
+    }
+  };
+  const secretKeySvg = renderApproveKey(secretThread, secretThread);
+  assert.ok(secretKeySvg.includes("SECRET REQ"));
+  assert.ok(secretKeySvg.includes("SECRET"));
+
+  const secretItem: PendingQuestionItem = {
+    threadId: "t-sec",
+    requestId: "turn-item:secret-request:sec-42",
+    createdAt: "2026-12-02T16:51:04Z",
+    threadTitle: "Automated Hestia Backups & Fleet Storage Map",
+    projectName: "homelab",
+    inputKind: "secret",
+    secretLabel: "Ceres sudo password (charles)",
+    secretReason: "Read Hyper Backup task status on Ceres; the earlier one-use secret file has expired.",
+    secretDelivery: "file",
+    questions: [],
+    dismissible: false,
+    detailsLoaded: true
+  };
+  const secretFrame = renderQuestionPanoramicFrame(secretItem, 0, 0, [], 0, 1);
+  const secretSvg = renderFullPanoramicSvg(secretFrame);
+  assert.ok(secretFrame.leftInner?.includes("SECRET INPUT"));
+  assert.ok(secretFrame.rightInner?.includes("SECRET · FILE"));
+  assert.ok(secretSvg.includes("Ceres sudo password (charles)"));
+  assert.ok(secretSvg.includes("OPEN IN T3"));
+  assert.ok(!secretSvg.includes("Loading question"));
+  assert.ok(!/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/.test(secretSvg));
+
+  const freeTextItem: PendingQuestionItem = {
+    threadId: "t-free",
+    requestId: "req-free-1",
+    createdAt: "2026-12-02T16:52:00Z",
+    threadTitle: "Deploy staging",
+    projectName: "infra",
+    inputKind: "question",
+    questions: [{ id: "q1", header: "Release Notes", question: "Provide the release note summary", options: [] }],
+    dismissible: true,
+    detailsLoaded: true
+  };
+  const freeFrame = renderQuestionPanoramicFrame(freeTextItem, 0, 0, [], 0, 1);
+  const freeSvg = renderFullPanoramicSvg(freeFrame);
+  assert.ok(freeSvg.includes("Free-text input required in T3 Code Desktop"));
+  assert.ok(freeSvg.includes("OPEN IN T3"));
+  assert.ok(!freeSvg.includes("TAP OPTION ON STRIP"));
 });
