@@ -1772,7 +1772,8 @@ export class T3Store {
     const seen = new Set<string>();
 
     for (const thread of this.getAllThreads()) {
-      const cached = this.projections.get(thread.id)?.payload;
+      const cachedEntry = this.projections.get(thread.id);
+      const cached = cachedEntry?.payload;
       const projectName = this.getProjectName(thread.projectId);
       const parentTitle = this.resolveParentTitle(thread);
       const isAppSubagent = Boolean(thread.lineage?.parentThreadId);
@@ -1790,8 +1791,14 @@ export class T3Store {
 
           const turnItem = [...(cached.turnItems ?? [])]
             .reverse()
-            .find((it) => it.type === "user_input_request" && it.requestId === req.id);
+            .find(
+              (it) =>
+                (it.type === "user_input_request" && it.requestId === req.id) ||
+                (it.type === "secret_request" && (it.id === req.id || it.requestId === req.id))
+            );
           const nativeSub = subagentByNode.get(req.nodeId);
+          const isSecret =
+            turnItem?.type === "secret_request" || req.id.includes("secret-request");
 
           items.push({
             threadId: thread.id,
@@ -1801,20 +1808,44 @@ export class T3Store {
             projectName,
             subagentTitle: nativeSub?.title || (isAppSubagent ? thread.title : undefined),
             parentThreadTitle: nativeSub ? thread.title : parentTitle,
+            inputKind: isSecret ? "secret" : "question",
+            secretLabel: isSecret ? (turnItem?.label || turnItem?.title || undefined) : undefined,
+            secretReason: isSecret ? (turnItem?.reason || undefined) : undefined,
+            secretDelivery: isSecret ? (turnItem?.delivery || undefined) : undefined,
             questions: turnItem?.questions ?? [],
             dismissible:
-              turnItem?.responseMode === "message" || req.responseCapability?.type === "message",
-            detailsLoaded: Boolean(turnItem?.questions)
+              !isSecret &&
+              (turnItem?.responseMode === "message" || req.responseCapability?.type === "message"),
+            detailsLoaded: true
           });
         }
-        continue;
       }
 
       if (isQuestionRequest(thread) && thread.pendingRuntimeRequest) {
         const req = thread.pendingRuntimeRequest;
         const key = `${thread.id}::${req.id}`;
         if (seen.has(key)) continue;
+        // Skip if projection explicitly marks this exact runtime request as already resolved
+        if (cached?.runtimeRequests?.some((r) => r.id === req.id && r.status !== "pending")) {
+          continue;
+        }
         seen.add(key);
+
+        // T3 Code represents `request_secret` as `pendingRuntimeRequest.kind = "user_input"` with
+        // a matching `secret_request` turnItem (and `runtimeRequests: []`) in the thread projection.
+        const matchingItem = cached?.turnItems
+          ? [...cached.turnItems]
+              .reverse()
+              .find(
+                (it) =>
+                  it.id === req.id ||
+                  it.requestId === req.id ||
+                  (it.type === "secret_request" && it.secretStatus === "pending")
+              )
+          : undefined;
+        const isSecret =
+          matchingItem?.type === "secret_request" || req.id.includes("secret-request");
+
         items.push({
           threadId: thread.id,
           requestId: req.id,
@@ -1823,9 +1854,15 @@ export class T3Store {
           projectName,
           subagentTitle: isAppSubagent ? thread.title : undefined,
           parentThreadTitle: parentTitle,
-          questions: [],
-          dismissible: false,
-          detailsLoaded: false
+          inputKind: isSecret ? "secret" : "question",
+          secretLabel: isSecret
+            ? (matchingItem?.label || matchingItem?.title || undefined)
+            : undefined,
+          secretReason: isSecret ? (matchingItem?.reason || undefined) : undefined,
+          secretDelivery: isSecret ? (matchingItem?.delivery || undefined) : undefined,
+          questions: matchingItem?.questions ?? [],
+          dismissible: !isSecret && matchingItem?.responseMode === "message",
+          detailsLoaded: Boolean(cachedEntry && (cachedEntry.requestKey === req.id || matchingItem))
         });
       }
     }

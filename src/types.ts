@@ -361,6 +361,9 @@ export interface ProjectionTurnItem {
   requestKind?: ProviderRequestKind;
   prompt?: string;
   reason?: string;
+  label?: string;
+  delivery?: string;
+  secretStatus?: string;
   fullAccessOverride?: string;
   appName?: string;
   options?: ProviderApprovalOption[];
@@ -422,6 +425,10 @@ export interface PendingQuestionItem {
   projectName: string;
   subagentTitle?: string;
   parentThreadTitle?: string;
+  inputKind?: "question" | "secret";
+  secretLabel?: string;
+  secretReason?: string;
+  secretDelivery?: string;
   questions: ProjectionUserInputQuestion[];
   dismissible: boolean;
   detailsLoaded: boolean;

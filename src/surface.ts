@@ -57,6 +57,7 @@ import type {
   ModelSelection,
   NewThreadSettings,
   PendingApprovalItem,
+  PendingQuestionItem,
   ProviderApprovalDecision,
   ProviderInteractionMode,
   QuickPromptSettings,
@@ -194,6 +195,143 @@ export function itemIndexForSlot(slot: number, originSlot: number, keyCount = 8)
   const safeOrigin = Math.max(0, Math.min(maxSlot, originSlot));
   if (slot === safeOrigin) return -1;
   return slot < safeOrigin ? slot : slot - 1;
+}
+
+type QuestionControlKind = "back" | "primary" | "dismiss" | "open";
+
+function questionControlForCol(
+  col: number,
+  bodyOriginSlot: number,
+  cols: number
+): QuestionControlKind | null {
+  const controlCount = Math.min(4, cols);
+  if (col < 0 || col >= controlCount) return null;
+  const originCol = Math.max(0, bodyOriginSlot) % cols;
+  const backCol = originCol < controlCount ? originCol : 0;
+  if (col === backCol) return "back";
+  const others: QuestionControlKind[] = ["primary", "dismiss", "open"];
+  const otherIdx = col < backCol ? col : col - 1;
+  return others[otherIdx] ?? null;
+}
+
+type NoOptionsQuestionAction = "open" | "dismiss" | "prev" | "next";
+
+function buildNoOptionsQuestionActions(
+  item: PendingQuestionItem | null,
+  total: number
+): NoOptionsQuestionAction[] {
+  const actions: NoOptionsQuestionAction[] = [];
+  if (item) actions.push("open");
+  if (item?.dismissible) actions.push("dismiss");
+  if (total > 1) actions.push("prev", "next");
+  return actions;
+}
+
+function renderNoOptionsQuestionKey(
+  item: PendingQuestionItem | null,
+  index: number,
+  total: number,
+  idx: number
+): string {
+  const isSecret = item?.inputKind === "secret";
+  if (idx === -1) {
+    return renderOverlayActionKey({
+      topLabel: isSecret ? "SECRET" : "QUESTION",
+      mainLabel: "BACK",
+      subLabel: "CLOSE VIEW",
+      accent: "#94A3B8",
+      bgTop: "#151C2B",
+      glyph: "back"
+    });
+  }
+  const actions = buildNoOptionsQuestionActions(item, total);
+  const act = actions[idx];
+  switch (act) {
+    case "open":
+      return isSecret
+        ? renderOverlayActionKey({
+            topLabel: "SECURE INPUT",
+            mainLabel: "OPEN IN T3",
+            subLabel: "ENTER SECRET",
+            accent: "#38BDF8",
+            bgTop: "#0B243E",
+            glyph: "open",
+            glow: true
+          })
+        : renderOverlayActionKey({
+            topLabel: "CUSTOM",
+            mainLabel: "TYPE IN T3",
+            subLabel: "OPEN APP",
+            accent: "#38BDF8",
+            bgTop: "#0B243E",
+            glyph: "open",
+            glow: true
+          });
+    case "dismiss":
+      return renderOverlayActionKey({
+        topLabel: "SKIP",
+        mainLabel: "DISMISS",
+        subLabel: "CANCEL Q",
+        accent: "#FB7185",
+        bgTop: "#360E18",
+        glyph: "cross"
+      });
+    case "prev":
+      return renderOverlayActionKey({
+        topLabel: `${index + 1}/${total}`,
+        mainLabel: "PREV",
+        subLabel: "QUEUE",
+        accent: isSecret ? "#F59E0B" : "#C084FC",
+        bgTop: isSecret ? "#241706" : "#24113B",
+        glyph: "prev"
+      });
+    case "next":
+      return renderOverlayActionKey({
+        topLabel: `${index + 1}/${total}`,
+        mainLabel: "NEXT",
+        subLabel: "QUEUE",
+        accent: isSecret ? "#F59E0B" : "#C084FC",
+        bgTop: isSecret ? "#241706" : "#24113B",
+        glyph: "next"
+      });
+    default:
+      return emptyOverlayTile();
+  }
+}
+
+async function handleNoOptionsQuestionAction(
+  store: T3Store,
+  item: PendingQuestionItem | null,
+  total: number,
+  idx: number,
+  cb: SurfaceDispatchCallbacks,
+  deviceId: string
+): Promise<boolean> {
+  if (idx === -1) {
+    store.closeOverlay(deviceId);
+    return true;
+  }
+  const actions = buildNoOptionsQuestionActions(item, total);
+  const act = actions[idx];
+  if (act === "open") {
+    if (item) cb.openThread(item.threadId);
+    return true;
+  }
+  if (act === "dismiss") {
+    if (item && item.dismissible) {
+      await dispatchQuestionDismissOptimistic(store, cb, item.threadId, item.requestId);
+    }
+    return true;
+  }
+  if (act === "prev") {
+    store.stepOverlayQueue(-1, deviceId);
+    return true;
+  }
+  if (act === "next") {
+    store.stepOverlayQueue(1, deviceId);
+    return true;
+  }
+  return true;
 }
 
 /**
@@ -420,8 +558,70 @@ function renderTopInfoRowKey(
 
     case "question": {
       const { item, index, total } = store.getActiveOverlayQuestion(deviceId);
-      const q = item?.questions[ov.questionIndex];
-      if (!item || !q) return col === 0 ? emptyOverlayTile("QUESTION") : emptyOverlayTile();
+      if (!item) return col === 0 ? emptyOverlayTile("QUESTION") : emptyOverlayTile();
+
+      if (item.inputKind === "secret") {
+        if (col === 0) {
+          return renderInfoCardKey({
+            accent: "#F59E0B",
+            bgTop: "#2D1A08",
+            topLabel: `SECRET ${index + 1}/${total}`,
+            lines: wrapLines(item.secretLabel || "SECRET REQUIRED", 12, 2),
+            footer: item.projectName.toUpperCase(),
+            glow: true,
+            center: true
+          });
+        }
+        if (col === 1) {
+          return renderInfoCardKey({
+            accent: "#F59E0B",
+            bgTop: "#1F160A",
+            topLabel: item.subagentTitle ? "SUBAGENT" : "THREAD",
+            lines: wrapLines(item.subagentTitle ?? item.threadTitle, 13, 3),
+            footer: item.secretDelivery
+              ? `SECRET · ${item.secretDelivery.toUpperCase()}`
+              : "OPEN IN T3"
+          });
+        }
+        const reasonSlots = Math.max(1, cols - 2);
+        const reasonText =
+          item.secretReason ||
+          (item.detailsLoaded ? "Enter securely in T3 Code Desktop" : "Fetching request details…");
+        const chunks = chunkTextForKeyCards(reasonText, 14, 3, reasonSlots);
+        const lines = chunks[col - 2];
+        if (!lines || lines.length === 0) return emptyOverlayTile();
+        return renderInfoCardKey({
+          accent: "#F59E0B",
+          bgTop: "#1C140A",
+          topLabel: col === 2 ? "REASON" : `INFO (${col - 1}/${chunks.length})`,
+          lines
+        });
+      }
+
+      const q = item.questions[ov.questionIndex];
+      if (!q) {
+        if (col === 0) {
+          return renderInfoCardKey({
+            accent: "#C084FC",
+            bgTop: "#271040",
+            topLabel: `QUESTION ${index + 1}/${total}`,
+            lines: wrapLines(item.detailsLoaded ? "OPEN IN T3" : "LOADING…", 12, 2),
+            footer: item.projectName.toUpperCase(),
+            glow: true,
+            center: true
+          });
+        }
+        if (col === 1) {
+          return renderInfoCardKey({
+            accent: "#C084FC",
+            bgTop: "#171429",
+            topLabel: item.subagentTitle ? "SUBAGENT" : "THREAD",
+            lines: wrapLines(item.subagentTitle ?? item.threadTitle, 13, 3),
+            footer: "TAP: OPEN T3"
+          });
+        }
+        return emptyOverlayTile();
+      }
 
       if (col === 0) {
         return renderInfoCardKey({
@@ -1382,22 +1582,27 @@ function renderSparseMixedOverlayKey(
   }
 
   if (ov.kind === "question") {
-    const { item } = store.getActiveOverlayQuestion(deviceId);
-    const question = item?.questions[ov.questionIndex];
+    const { item, index, total } = store.getActiveOverlayQuestion(deviceId);
+    const isSecret = item?.inputKind === "secret";
+    const question = isSecret ? undefined : item?.questions[ov.questionIndex];
     const options = question?.options ?? [];
     const selected = question ? (ov.selectedByQuestionId[question.id] ?? []) : [];
     if (localCount === 1) {
       return renderOverlayActionKey({
-        topLabel: "QUESTION",
+        topLabel: isSecret ? "SECRET" : "QUESTION",
         mainLabel: "OPEN T3",
         subLabel: "HOLD: CLOSE",
-        accent: "#C084FC",
-        bgTop: "#271040",
+        accent: isSecret ? "#F59E0B" : "#C084FC",
+        bgTop: isSecret ? "#2D1A08" : "#271040",
         glyph: "open",
         glow: true
       });
     }
-    if (localIdx === 0) {
+    const idx = itemIndexForSlot(localIdx, originLocalIdx, localCount);
+    if (!item || isSecret || options.length === 0) {
+      return renderNoOptionsQuestionKey(item, index, total, idx);
+    }
+    if (idx === -1) {
       return renderOverlayActionKey({
         topLabel: "QUESTION",
         mainLabel: "BACK",
@@ -1407,7 +1612,7 @@ function renderSparseMixedOverlayKey(
         glyph: "back"
       });
     }
-    if (localCount === 2 || localIdx === 1) {
+    if (localCount === 2 || idx === 0) {
       return question?.multiSelect
         ? renderOverlayActionKey({
             topLabel: `${selected.length} PICKED`,
@@ -1429,9 +1634,9 @@ function renderSparseMixedOverlayKey(
             disabled: !item
           });
     }
-    const optIdx = localIdx - 2;
+    const optIdx = idx - 1;
     const opt = options[ov.optionPage * Math.max(1, localCount - 2) + optIdx];
-    if (!opt) return emptyOverlayTile(`OPT ${optIdx + 1}`);
+    if (!opt) return emptyOverlayTile();
     const isSelected = selected.includes(opt.label);
     return renderOverlayActionKey({
       topLabel: isSelected ? "SELECTED" : `OPT ${optIdx + 1}`,
@@ -1544,11 +1749,20 @@ function renderOverlayKeySvgInternal(
     return renderApprovalActionSlot(store, bodySlot, geom.deviceId);
   }
 
-  // ---- Question Responder ----
+  // ---- Question / Secret Responder ----
   if (ov.kind === "question") {
-    const { item } = store.getActiveOverlayQuestion(geom.deviceId);
-    const question = item?.questions[ov.questionIndex];
+    const { item, index, total } = store.getActiveOverlayQuestion(geom.deviceId);
+    const isSecret = item?.inputKind === "secret";
+    const question = isSecret ? undefined : item?.questions[ov.questionIndex];
     const options = question?.options ?? [];
+
+    // Secret inputs & free-text / no-options prompts: BACK sits directly on `bodyOriginSlot`
+    // alongside a clean glowing OPEN IN T3 / TYPE IN T3 action (no empty OPT 1..4 placeholders).
+    if (!item || isSecret || options.length === 0) {
+      const idx = itemIndexForSlot(bodySlot, bodyOriginSlot, bodyCount);
+      return renderNoOptionsQuestionKey(item, index, total, idx);
+    }
+
     const optionsPerPage = useBanner
       ? geom.cols
       : geom.stripCols === 0 && keyCount <= 6
@@ -1560,9 +1774,10 @@ function renderOverlayKeySvgInternal(
     );
     const selected = question ? (ov.selectedByQuestionId[question.id] ?? []) : [];
 
-    // Compact 3x2 Mini question layout: 0=BACK, 1=SUBMIT/OPEN, 2..5=Options 1..4
+    // Compact 3x2 Mini question layout: BACK on origin (0 or 1), SUBMIT/OPEN on the other, 2..5=Options 1..4
     if (geom.stripCols === 0 && !useBanner && keyCount <= 6) {
-      if (slot === 0) {
+      const miniBackSlot = bodyOriginSlot === 1 ? 1 : 0;
+      if (slot === miniBackSlot) {
         return renderOverlayActionKey({
           topLabel: "QUESTION",
           mainLabel: "BACK",
@@ -1572,7 +1787,7 @@ function renderOverlayKeySvgInternal(
           glyph: "back"
         });
       }
-      if (slot === 1) {
+      if (slot === (miniBackSlot === 0 ? 1 : 0)) {
         return question?.multiSelect
           ? renderOverlayActionKey({
               topLabel: `${selected.length} PICKED`,
@@ -1596,7 +1811,7 @@ function renderOverlayKeySvgInternal(
       }
       const optSlot = slot - 2;
       const opt = pageOptions[optSlot];
-      if (!opt) return emptyOverlayTile(`OPT ${optSlot + 1}`);
+      if (!opt) return emptyOverlayTile();
       const isSelected = selected.includes(opt.label);
       return renderOverlayActionKey({
         topLabel: isSelected ? "SELECTED" : `OPT ${ov.optionPage * optionsPerPage + optSlot + 1}`,
@@ -1615,8 +1830,8 @@ function renderOverlayKeySvgInternal(
     const optionsRow = useBanner ? 2 : 1;
 
     if (row === controlsRow) {
-      switch (col) {
-        case 0:
+      switch (questionControlForCol(col, bodyOriginSlot, geom.cols)) {
+        case "back":
           return renderOverlayActionKey({
             topLabel: "QUESTION",
             mainLabel: "BACK",
@@ -1625,7 +1840,7 @@ function renderOverlayKeySvgInternal(
             bgTop: "#151C2B",
             glyph: "back"
           });
-        case 1:
+        case "primary":
           return question?.multiSelect
             ? renderOverlayActionKey({
                 topLabel: `${selected.length} PICKED`,
@@ -1646,25 +1861,24 @@ function renderOverlayKeySvgInternal(
                 glyph: "next",
                 disabled: options.length <= optionsPerPage
               });
-        case 2:
+        case "dismiss":
           return renderOverlayActionKey({
             topLabel: "SKIP",
             mainLabel: "DISMISS",
-            subLabel: item?.dismissible ? "CANCEL Q" : "NOT DISMISS",
+            subLabel: item.dismissible ? "CANCEL Q" : "NOT DISMISS",
             accent: "#FB7185",
             bgTop: "#360E18",
             glyph: "cross",
-            disabled: !item?.dismissible
+            disabled: !item.dismissible
           });
-        case 3:
+        case "open":
           return renderOverlayActionKey({
             topLabel: "CUSTOM",
             mainLabel: "TYPE IN T3",
             subLabel: "OPEN APP",
             accent: "#38BDF8",
             bgTop: "#0B243E",
-            glyph: "open",
-            disabled: !item
+            glyph: "open"
           });
         default:
           return emptyOverlayTile();
@@ -1675,17 +1889,7 @@ function renderOverlayKeySvgInternal(
       const optSlot = col;
       if (optSlot >= optionsPerPage) return emptyOverlayTile();
       const opt = pageOptions[optSlot];
-      if (!opt) {
-        return renderOverlayActionKey({
-          topLabel: `OPT ${ov.optionPage * optionsPerPage + optSlot + 1}`,
-          mainLabel: "—",
-          accent: "#334155",
-          bgTop: "#0D111C",
-          glyph: "number",
-          glyphText: String(ov.optionPage * optionsPerPage + optSlot + 1),
-          disabled: true
-        });
-      }
+      if (!opt) return emptyOverlayTile();
       const isSelected = selected.includes(opt.label);
       return renderOverlayActionKey({
         topLabel: isSelected ? "SELECTED" : `OPTION ${ov.optionPage * optionsPerPage + optSlot + 1}`,
@@ -2556,29 +2760,35 @@ async function handleSparseMixedOverlayKeyPress(
   }
 
   if (ov.kind === "question") {
-    const { item } = store.getActiveOverlayQuestion(deviceId);
+    const { item, total } = store.getActiveOverlayQuestion(deviceId);
+    const isSecret = item?.inputKind === "secret";
+    const question = isSecret ? undefined : item?.questions[ov.questionIndex];
+    const options = question?.options ?? [];
     if (localCount === 1) {
       if (isLongPress) store.closeOverlay(deviceId);
       else if (item) cb.openThread(item.threadId);
       return true;
     }
-    if (localIdx === 0) {
+    const idx = itemIndexForSlot(localIdx, originLocalIdx, localCount);
+    if (!item || isSecret || options.length === 0) {
+      return handleNoOptionsQuestionAction(store, item, total, idx, cb, deviceId);
+    }
+    if (idx === -1) {
       store.closeOverlay(deviceId);
       return true;
     }
-    if (localCount === 2 || localIdx === 1) {
-      const q = item?.questions[ov.questionIndex];
-      if (q?.multiSelect) {
+    if (localCount === 2 || idx === 0) {
+      if (question?.multiSelect) {
         const res = store.submitCurrentMultiSelectQuestion(deviceId);
         if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
           await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
         }
-      } else if (item) {
+      } else {
         cb.openThread(item.threadId);
       }
       return true;
     }
-    const optIdx = localIdx - 2;
+    const optIdx = idx - 1;
     const perPage = Math.max(1, localCount - 2);
     const res = store.selectQuestionOption(optIdx, deviceId, perPage);
     if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
@@ -2901,22 +3111,31 @@ async function handleOverlayKeyPressInternal(
   }
 
   if (ov.kind === "question") {
-    const { item } = store.getActiveOverlayQuestion(geom.deviceId);
+    const { item, total } = store.getActiveOverlayQuestion(geom.deviceId);
+    const isSecret = item?.inputKind === "secret";
+    const question = isSecret ? undefined : item?.questions[ov.questionIndex];
+    const options = question?.options ?? [];
+
+    if (!item || isSecret || options.length === 0) {
+      const idx = itemIndexForSlot(bodySlot, bodyOriginSlot, bodyCount);
+      return handleNoOptionsQuestionAction(store, item, total, idx, cb, geom.deviceId);
+    }
+
     const optionsPerPage = useBanner ? geom.cols : 4;
 
     if (geom.stripCols === 0 && !useBanner && keyCount <= 6) {
-      if (slot === 0) {
+      const miniBackSlot = bodyOriginSlot === 1 ? 1 : 0;
+      if (slot === miniBackSlot) {
         store.closeOverlay(geom.deviceId);
         return true;
       }
-      if (slot === 1) {
-        const q = item?.questions[ov.questionIndex];
-        if (q?.multiSelect) {
+      if (slot === (miniBackSlot === 0 ? 1 : 0)) {
+        if (question?.multiSelect) {
           const res = store.submitCurrentMultiSelectQuestion(geom.deviceId);
           if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
             await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
           }
-        } else if (item) {
+        } else {
           cb.openThread(item.threadId);
         }
         return true;
@@ -2935,13 +3154,13 @@ async function handleOverlayKeyPressInternal(
     const optionsRow = useBanner ? 2 : 1;
 
     if (row === controlsRow) {
-      if (col === 0) {
+      const ctrl = questionControlForCol(col, bodyOriginSlot, geom.cols);
+      if (ctrl === "back") {
         store.closeOverlay(geom.deviceId);
         return true;
       }
-      if (col === 1) {
-        const q = item?.questions[ov.questionIndex];
-        if (q?.multiSelect) {
+      if (ctrl === "primary") {
+        if (question?.multiSelect) {
           const res = store.submitCurrentMultiSelectQuestion(geom.deviceId);
           if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
             await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);
@@ -2951,14 +3170,14 @@ async function handleOverlayKeyPressInternal(
         }
         return true;
       }
-      if (col === 2) {
-        if (item && item.dismissible) {
+      if (ctrl === "dismiss") {
+        if (item.dismissible) {
           await dispatchQuestionDismissOptimistic(store, cb, item.threadId, item.requestId);
         }
         return true;
       }
-      if (col === 3) {
-        if (item) cb.openThread(item.threadId);
+      if (ctrl === "open") {
+        cb.openThread(item.threadId);
         return true;
       }
       return true;
@@ -3521,6 +3740,12 @@ export async function handleOverlayDialTapOrPress(
   }
 
   if (ov.kind === "question") {
+    const { item } = store.getActiveOverlayQuestion(geom.deviceId);
+    const question = item?.inputKind === "secret" ? undefined : item?.questions[ov.questionIndex];
+    if (!item || item.inputKind === "secret" || (question?.options?.length ?? 0) === 0) {
+      if (item) cb.openThread(item.threadId);
+      return true;
+    }
     const res = store.selectQuestionOption(col, geom.deviceId, 4);
     if (res.readyToSubmit && res.threadId && res.requestId && res.answers) {
       await dispatchQuestionAnswerOptimistic(store, cb, res.threadId, res.requestId, res.answers);

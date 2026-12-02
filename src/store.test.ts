@@ -908,10 +908,13 @@ test("overlay key & dial handlers dispatch Approval, Multi-Select Question, Snoo
   assert.equal(events[0], "approve:t-app:req-a:acceptForSession");
   assert.equal(String(store.overlay.kind), "question");
 
-  // 2. Multi-select question: tap option 0 & option 1 on touch strip (dials 0 & 1), then press SUBMIT (slot 1)
+  // 2. Multi-select question (originSlot = 1 -> BACK at col 1, SUBMIT at col 0):
+  //    tap option 0 & option 1 on touch strip (dials 0 & 1), then press SUBMIT (col 0, row 0)
+  assert.ok(renderOverlayKeySvg(store, 1, 0)?.includes("BACK"));
+  assert.ok(renderOverlayKeySvg(store, 0, 0)?.includes("SUBMIT"));
   await handleOverlayDialTapOrPress(store, 0, cb);
   await handleOverlayDialTapOrPress(store, 1, cb);
-  await handleOverlayKeyPress(store, 1, 0, false, cb);
+  await handleOverlayKeyPress(store, 0, 0, false, cb);
   assert.equal(events[1], 'answer:t-multi:req-m:{"targets":["macOS","Linux"]}');
   assert.equal(String(store.overlay.kind), "none");
 
@@ -1741,4 +1744,123 @@ test("approvals update UI optimistically before RPC resolves and fire immediatel
 
   resolveRpc();
   await pendingPress;
+});
+
+test("secret_request projection hydrates without hanging, places BACK on originSlot, and opens T3 on key or strip tap", async () => {
+  const store = new T3Store();
+  store.applyShellSnapshot(
+    [{ id: "p-homelab", title: "homelab", workspaceRoot: "/Users/charlesbine/lab" }],
+    [
+      makeThread({
+        id: "t-sec",
+        projectId: "p-homelab",
+        title: "Automated Hestia Backups & Fleet Storage Map",
+        status: "waiting_input",
+        pendingRuntimeRequest: {
+          id: "turn-item:secret-request:sr-1",
+          kind: "user_input",
+          createdAt: "2026-12-02T16:51:04.400Z"
+        }
+      })
+    ],
+    false
+  );
+
+  // Before projection loads, secret request is already detected by requestId and marked detailsLoaded=false
+  const beforeLoad = store.getPendingQuestionQueue();
+  assert.equal(beforeLoad.length, 1);
+  assert.equal(beforeLoad[0]!.inputKind, "secret");
+  assert.equal(beforeLoad[0]!.detailsLoaded, false);
+
+  // T3 Code returns runtimeRequests: [] (or earlier resolved requests) + secret_request in turnItems
+  store.applyThreadProjection("t-sec", {
+    runtimeRequests: [
+      {
+        id: "old-cmd-req",
+        nodeId: "n0",
+        kind: "command",
+        status: "resolved",
+        responseCapability: { type: "live" },
+        createdAt: "2026-12-02T16:40:00.000Z"
+      }
+    ],
+    turnItems: [
+      {
+        id: "turn-item:secret-request:sr-1",
+        type: "secret_request",
+        title: "Ceres sudo password (charles)",
+        label: "Ceres sudo password (charles)",
+        reason: "Read Hyper Backup task status on Ceres; the earlier one-use secret file has expired.",
+        delivery: "file",
+        secretStatus: "pending"
+      }
+    ]
+  });
+
+  const hydrated = store.getPendingQuestionQueue();
+  assert.equal(hydrated.length, 1);
+  assert.equal(hydrated[0]!.inputKind, "secret");
+  assert.equal(hydrated[0]!.detailsLoaded, true);
+  assert.equal(hydrated[0]!.secretLabel, "Ceres sudo password (charles)");
+  assert.equal(hydrated[0]!.secretDelivery, "file");
+  assert.ok(hydrated[0]!.secretReason?.includes("Hyper Backup"));
+
+  const opened: string[] = [];
+  const cb: SurfaceDispatchCallbacks = {
+    approveRequest: async () => {},
+    respondToUserInput: async () => {},
+    dismissUserInput: async () => {},
+    sendPrompt: async () => {},
+    snoozeThreadUntil: async () => {},
+    unsnoozeThread: async () => {},
+    settleToggle: async () => {},
+    pinToggle: async () => {},
+    markThreadUnread: async () => {},
+    interruptOrStop: async () => {},
+    createAndOpenThread: async () => {},
+    openThread: (id) => opened.push(id),
+    openUrl: () => {},
+    resync: async () => {}
+  };
+
+  // Opened from Key 2 (ANSWER / SECRET REQ, originSlot = 1):
+  // BACK sits right on Key 2 (col 1, row 0), OPEN IN T3 sits on Key 1 (col 0, row 0), no OPT 1..4 clutter!
+  assert.equal(store.openQuestionOverlay("t-sec", 1), true);
+  const k0 = renderOverlayKeySvg(store, 0, 0) ?? "";
+  const k1 = renderOverlayKeySvg(store, 1, 0) ?? "";
+  const k4 = renderOverlayKeySvg(store, 0, 1) ?? "";
+  assert.ok(k0.includes("OPEN IN T3") && k0.includes("ENTER SECRET"));
+  assert.ok(k1.includes("BACK") && k1.includes("SECRET"));
+  assert.ok(!k4.includes("OPT 1"), "no empty OPT 1..4 tiles on secret prompt");
+
+  // Panoramic touch strip shows SECRET INPUT + label + reason (never "Loading question…")
+  const d0 = renderOverlayDialSvg(store, 0) ?? "";
+  const d1 = renderOverlayDialSvg(store, 1) ?? "";
+  assert.ok(d0.includes("SECRET INPUT"));
+  assert.ok(d1.includes("Ceres sudo password (charles)"));
+  assert.ok(d1.includes("SECRET · FILE"));
+  assert.ok(!d0.includes("Loading question"));
+  assert.ok(!d1.includes("Loading question"));
+
+  // Key 1 (OPEN IN T3) and touch-strip tap both jump to thread in T3 Code
+  await handleOverlayKeyPress(store, 0, 0, false, cb);
+  await handleOverlayDialTapOrPress(store, 2, cb);
+  assert.deepEqual(opened, ["t-sec", "t-sec"]);
+
+  // Key 2 (BACK, right on originSlot = 1) closes the overlay
+  await handleOverlayKeyPress(store, 1, 0, false, cb);
+  assert.equal(store.getOverlay().kind, "none");
+
+  // Opened from Key 1 (FLEET PULSE, originSlot = 0): BACK moves to Key 1, OPEN IN T3 to Key 2!
+  assert.equal(store.openQuestionOverlay("t-sec", 0), true);
+  assert.ok((renderOverlayKeySvg(store, 0, 0) ?? "").includes("BACK"));
+  assert.ok((renderOverlayKeySvg(store, 1, 0) ?? "").includes("OPEN IN T3"));
+  await handleOverlayKeyPress(store, 0, 0, false, cb);
+  assert.equal(store.getOverlay().kind, "none");
+
+  // MK.2 virtual top info row renders SECRET & REASON cards cleanly
+  const mk2 = geometryFromDevice({ id: "dev-mk2-sec", type: 0, size: { columns: 5, rows: 3 } });
+  assert.equal(store.openQuestionOverlay("t-sec", 1, mk2.deviceId), true);
+  assert.ok((renderOverlayKeySvg(store, 0, 0, mk2) ?? "").includes("SECRET 1/1"));
+  assert.ok((renderOverlayKeySvg(store, 2, 0, mk2) ?? "").includes("REASON"));
 });
