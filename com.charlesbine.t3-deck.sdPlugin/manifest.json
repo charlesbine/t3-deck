@@ -339,7 +339,7 @@
       "Readonly": false
     }
   ],
-  "SDKVersion": 2,
+  "SDKVersion": 3,
   "Software": {
     "MinimumVersion": "7.1"
   },

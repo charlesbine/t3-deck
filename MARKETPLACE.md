@@ -17,7 +17,7 @@ This checklist covers everything required to submit **T3 Deck** via the [Elgato 
 
 Elgato's Marketplace review verifies every item below:
 
-- [x] **Official SDK v2:** Built on `@elgato/streamdeck` `^2.1.0` with `SDKVersion: 2` and `Nodejs.Version: "24"`.
+- [x] **Official SDK v3 manifest:** Built on `@elgato/streamdeck` `^2.1.0` with `SDKVersion: 3` and `Nodejs.Version: "24"`.
 - [x] **Packaged via official Stream Deck CLI (`>= 1.6`):** `npm run pack` runs `streamdeck validate` (0 warnings) and `streamdeck pack` (produces `com.charlesbine.t3-deck.streamDeckPlugin` with Elgato DRM packaging support).
 - [x] **Immutable plugin bundle:** T3 Deck never writes inside `com.charlesbine.t3-deck.sdPlugin/` at runtime — its scoped session token lives in `~/.config/t3-deck/session.json` (`0600`) and logs go through `@elgato/streamdeck`'s logger.
 - [x] **No runtime `manifest.json` reads:** Plugin code never reads `manifest.json` from disk.
@@ -57,6 +57,7 @@ All required Elgato Marketplace dimensions are already generated in `marketing/m
 | **Product Thumbnail** | `1920 × 960 px` PNG | [thumbnail-1920x960.png](marketing/marketplace/thumbnail-1920x960.png) |
 | **Gallery Image 1** | `1920 × 960 px` PNG | [gallery-1-storyboard-1920x960.png](marketing/marketplace/gallery-1-storyboard-1920x960.png) |
 | **Gallery Image 2** | `1920 × 960 px` PNG | [gallery-2-multidevice-1920x960.png](marketing/marketplace/gallery-2-multidevice-1920x960.png) |
+| **Gallery Image 3** | `1920 × 960 px` PNG (min 3 required) | [gallery-3-mk2-hardware-1920x960.png](marketing/marketplace/gallery-3-mk2-hardware-1920x960.png) |
 | **Optional Demo Video** | `1920 × 1080 px` MP4 (< 250 MB) | *(Optional — short 30s phone clip of approving a subagent command & turning dials converts super well!)* |
 
 ---
