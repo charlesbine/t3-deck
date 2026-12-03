@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import streamDeck, {
   action,
   type DialAction,
@@ -147,22 +148,42 @@ class LongPressTracker {
 
 const store = new T3Store();
 const pressTracker = new LongPressTracker();
-const fetchingProjections = new Set<string>();
+const fetchingQuickItems = new Set<string>();
+const fetchingProjectionReqByThread = new Map<string, string>();
+const projectionRetryTimers = new Map<string, NodeJS.Timeout>();
 const fetchingTurnItems = new Set<string>();
+const PROJECTION_RETRY_DELAY_MS = 2_000;
+
+function clearProjectionRetries(): void {
+  for (const timer of projectionRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  projectionRetryTimers.clear();
+}
 
 const client = new T3Client(
   {
-    onConnectionChange: (state, detail) => store.setConnection(state, detail),
+    onConnectionChange: (state, detail) => {
+      if (state !== "connected") {
+        clearProjectionRetries();
+      }
+      store.setConnection(state, detail);
+    },
     onConfigSnapshot: (cfg) => store.applyConfigSnapshot(cfg),
     onProvidersUpdated: (providers) => store.applyProvidersUpdated(providers),
     onSettingsUpdated: (settings) => store.applySettingsUpdated(settings),
     onPeerLinksUpdated: (links) => store.applyPeerLinksUpdated(links),
     onUsageLimitSourcesUpdated: (sources) => store.applyUsageLimitSourcesUpdated(sources),
-    onShellSnapshot: (projects, threads, isEnrichment) =>
-      store.applyShellSnapshot(projects, threads, isEnrichment),
+    onShellSnapshot: (projects, threads, isEnrichment) => {
+      store.applyShellSnapshot(projects, threads, isEnrichment);
+      if (!isEnrichment) syncBackgroundData();
+    },
     onProjectUpdated: (project) => store.applyProjectUpdated(project),
     onProjectRemoved: (projectId) => store.applyProjectRemoved(projectId),
-    onThreadUpdated: (thread, location) => store.applyThreadUpdated(thread, location),
+    onThreadUpdated: (thread, location) => {
+      store.applyThreadUpdated(thread, location);
+      if (thread.pendingRuntimeRequest) syncBackgroundData();
+    },
     onThreadRemoved: (threadId) => store.applyThreadRemoved(threadId)
   },
   {
@@ -743,20 +764,69 @@ function routeOverlayDialTapOrPress(dial: DialAction): boolean {
 function syncBackgroundData(): void {
   if (!client.isConnected) return;
 
+  // 0. Fast-path (~5ms): fetch the single request turn item directly via `getTurnItem` so
+  // command/file-change prompts, questions, and secret prompts render immediately without
+  // waiting 1-7s for the full thread projection payload.
+  for (const { threadId, requestId, itemId } of store.getQuickRequestTargets()) {
+    const key = `${threadId}::${requestId}`;
+    if (fetchingQuickItems.has(key)) continue;
+    fetchingQuickItems.add(key);
+    void client
+      .getTurnItem(threadId, itemId)
+      .then((item) => {
+        store.applyQuickRequestItem(threadId, requestId, item);
+        if (!item) syncBackgroundData();
+      })
+      .catch(() => {
+        store.applyQuickRequestItem(threadId, requestId, null);
+        syncBackgroundData();
+      })
+      .finally(() => {
+        fetchingQuickItems.delete(key);
+      });
+  }
+
   // 1. Fetch full thread projection on demand whenever a pending approval/question arrives
-  for (const threadId of store.getThreadsNeedingProjectionFetch()) {
-    if (fetchingProjections.has(threadId)) continue;
-    fetchingProjections.add(threadId);
+  // (hydrates detailItem inputs/diffs, subagents, and multi-request lists; skips secret_request
+  // once already hydrated by step 0).
+  for (const { threadId, requestId } of store.getProjectionFetchTargets()) {
+    if (fetchingProjectionReqByThread.has(threadId)) continue;
+    const retryKey = `${threadId}::${requestId}`;
+    if (projectionRetryTimers.has(retryKey)) continue;
+    fetchingProjectionReqByThread.set(threadId, requestId);
+    const startedAt = performance.now();
     void client
       .getThreadProjection(threadId)
       .then((payload) => {
-        store.applyThreadProjection(threadId, payload);
+        const elapsedMs = performance.now() - startedAt;
+        if (elapsedMs >= 500) {
+          streamDeck.logger.warn(
+            `Slow getThreadProjection(${threadId}) took ${Math.round(elapsedMs)}ms`
+          );
+        }
+        store.applyThreadProjection(threadId, payload, requestId);
       })
       .catch((err) => {
         streamDeck.logger.warn(`getThreadProjection(${threadId}) failed: ${String(err)}`);
+        if (client.isConnected && !projectionRetryTimers.has(retryKey)) {
+          const timer = setTimeout(() => {
+            projectionRetryTimers.delete(retryKey);
+            syncBackgroundData();
+          }, PROJECTION_RETRY_DELAY_MS);
+          timer.unref?.();
+          projectionRetryTimers.set(retryKey, timer);
+        }
       })
       .finally(() => {
-        fetchingProjections.delete(threadId);
+        if (fetchingProjectionReqByThread.get(threadId) === requestId) {
+          fetchingProjectionReqByThread.delete(threadId);
+        }
+        // If a newer chained approval arrived on this thread while the older projection was
+        // still in flight, kick off its fetch immediately.
+        const currentReqId = store.getThreadById(threadId)?.pendingRuntimeRequest?.id;
+        if (currentReqId && currentReqId !== requestId) {
+          syncBackgroundData();
+        }
       });
   }
 
@@ -2201,7 +2271,7 @@ const allRefreshers = [
   voicePromptAction
 ];
 
-const RENDER_COOLDOWN_MS = 16;
+const BACKGROUND_RENDER_COOLDOWN_MS = 120;
 let renderMicrotaskQueued = false;
 let renderTimer: NodeJS.Timeout | null = null;
 let lastRenderAt = 0;
@@ -2212,6 +2282,7 @@ function flushRender(): void {
     clearTimeout(renderTimer);
     renderTimer = null;
   }
+  const renderStart = performance.now();
   lastRenderAt = Date.now();
   flushGeometryCache = new Map();
   flushFrameCache = new Map();
@@ -2223,19 +2294,32 @@ function flushRender(): void {
     flushGeometryCache = null;
     flushFrameCache = null;
   }
+  const renderMs = performance.now() - renderStart;
+  if (renderMs >= 40) {
+    streamDeck.logger.warn(`Slow flushRender took ${Math.round(renderMs)}ms`);
+  }
   syncBackgroundData();
 }
 
-function scheduleRender(deferMs = 0): void {
-  if (deferMs > 0) {
+function scheduleRender(priorityOrDefer: "immediate" | "background" | number = "immediate"): void {
+  if (typeof priorityOrDefer === "number") {
     if (!renderMicrotaskQueued && !renderTimer) {
-      renderTimer = setTimeout(flushRender, deferMs);
+      renderTimer = setTimeout(flushRender, priorityOrDefer);
     }
     return;
   }
   if (renderMicrotaskQueued) return;
+  if (priorityOrDefer === "immediate") {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    renderMicrotaskQueued = true;
+    queueMicrotask(flushRender);
+    return;
+  }
   const elapsed = Date.now() - lastRenderAt;
-  if (elapsed >= RENDER_COOLDOWN_MS) {
+  if (elapsed >= BACKGROUND_RENDER_COOLDOWN_MS) {
     if (renderTimer) {
       clearTimeout(renderTimer);
       renderTimer = null;
@@ -2245,14 +2329,17 @@ function scheduleRender(deferMs = 0): void {
     return;
   }
   if (!renderTimer) {
-    renderTimer = setTimeout(flushRender, Math.max(1, RENDER_COOLDOWN_MS - elapsed));
+    renderTimer = setTimeout(
+      flushRender,
+      Math.max(1, BACKGROUND_RENDER_COOLDOWN_MS - elapsed)
+    );
   }
 }
 
-store.subscribe(() => scheduleRender());
+store.subscribe((priority) => scheduleRender(priority));
 
 // Periodic refresh for relative countdowns (snooze expiry, usage reset timers)
-const clockTimer = setInterval(() => scheduleRender(), 30_000);
+const clockTimer = setInterval(() => scheduleRender("background"), 30_000);
 clockTimer.unref();
 
 // Dismiss any active overlay on page/profile/folder transitions (e.g. swiping the Stream Deck+
@@ -2283,11 +2370,13 @@ for (const actionInstance of allRefreshers) {
 
 process.once("SIGTERM", () => {
   clearInterval(clockTimer);
+  clearProjectionRetries();
   client.stop();
   process.exit(0);
 });
 process.once("SIGINT", () => {
   clearInterval(clockTimer);
+  clearProjectionRetries();
   client.stop();
   process.exit(0);
 });

@@ -2465,6 +2465,7 @@ async function dispatchApprovalOptimistic(
   try {
     await cb.approveRequest(threadId, requestId, decision);
   } catch (err) {
+    store.unmarkRequestResolvedLocally(threadId, requestId);
     store.setToast(toastTarget, "FAILED", "#FB7185", 1500);
     throw err;
   }
@@ -2482,6 +2483,7 @@ async function dispatchQuestionAnswerOptimistic(
   try {
     await cb.respondToUserInput(threadId, requestId, answers);
   } catch (err) {
+    store.unmarkRequestResolvedLocally(threadId, requestId);
     store.setToast("approve", "FAILED", "#FB7185", 1500);
     throw err;
   }
@@ -2497,6 +2499,7 @@ async function dispatchQuestionDismissOptimistic(
   try {
     await cb.dismissUserInput(threadId, requestId);
   } catch (err) {
+    store.unmarkRequestResolvedLocally(threadId, requestId);
     store.setToast("stop", "FAILED", "#FB7185", 1500);
     throw err;
   }

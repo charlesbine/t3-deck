@@ -374,7 +374,13 @@ test("panoramic approval & question queue advances across subagents and closes c
   });
 
   store.applyShellSnapshot([proj], [parent, sub1, sub2, qThread], false);
-  assert.deepEqual(store.getThreadsNeedingProjectionFetch().sort(), ["t-q", "t-sub-1", "t-sub-2"]);
+  assert.deepEqual(
+    store
+      .getProjectionFetchTargets()
+      .map((t) => t.threadId)
+      .sort(),
+    ["t-q", "t-sub-1", "t-sub-2"]
+  );
 
   store.applyThreadProjection("t-sub-1", {
     runtimeRequests: [
@@ -1863,4 +1869,434 @@ test("secret_request projection hydrates without hanging, places BACK on originS
   assert.equal(store.openQuestionOverlay("t-sec", 1, mk2.deviceId), true);
   assert.ok((renderOverlayKeySvg(store, 0, 0, mk2) ?? "").includes("SECRET 1/1"));
   assert.ok((renderOverlayKeySvg(store, 2, 0, mk2) ?? "").includes("REASON"));
+});
+
+test("fast-path getTurnItem hydrates approvals, questions, and secrets before full projection loads", () => {
+  const store = new T3Store();
+  store.applyShellSnapshot(
+    [{ id: "p-1", title: "app", workspaceRoot: "/tmp/app" }],
+    [
+      makeThread({
+        id: "t-cmd",
+        projectId: "p-1",
+        title: "Deploy Checks",
+        pendingRuntimeRequest: {
+          id: "runtime-request:req-cmd-1",
+          kind: "command",
+          createdAt: "2026-12-03T18:00:00Z"
+        }
+      }),
+      makeThread({
+        id: "t-ag",
+        projectId: "p-1",
+        title: "Antigravity Build",
+        pendingRuntimeRequest: {
+          id: "runtime-request:req-ag-1",
+          kind: "command",
+          createdAt: "2026-12-03T18:00:01Z"
+        }
+      }),
+      makeThread({
+        id: "t-sec-fast",
+        projectId: "p-1",
+        title: "Secret Prompt",
+        pendingRuntimeRequest: {
+          id: "turn-item:secret-request:sr-fast",
+          kind: "user_input",
+          createdAt: "2026-12-03T18:00:02Z"
+        }
+      })
+    ],
+    false
+  );
+
+  // Secret request waits for 5ms getTurnItem first (does not eagerly fire 436KB getThreadProjection)
+  const quickTargets = store.getQuickRequestTargets();
+  assert.equal(quickTargets.length, 3);
+  const cmdTarget = quickTargets.find((t) => t.threadId === "t-cmd");
+  const secTarget = quickTargets.find((t) => t.threadId === "t-sec-fast");
+  assert.equal(cmdTarget?.itemId, "turn-item:runtime-request:runtime-request%3Areq-cmd-1");
+  assert.equal(secTarget?.itemId, "turn-item:secret-request:sr-fast");
+  assert.deepEqual(
+    store
+      .getProjectionFetchTargets()
+      .map((t) => t.threadId)
+      .sort(),
+    ["t-ag", "t-cmd"]
+  );
+
+  // 1. Command approval with real prompt hydrates immediately via quick item
+  store.applyQuickRequestItem("t-cmd", "runtime-request:req-cmd-1", {
+    id: cmdTarget!.itemId,
+    type: "approval_request",
+    requestId: "runtime-request:req-cmd-1",
+    requestKind: "command",
+    prompt: "git push --force origin main",
+    reason: "Push rebased branch",
+    options: [
+      { decision: "accept", label: "Allow" },
+      { decision: "acceptAlways", label: "Always" }
+    ]
+  });
+  const cmdApproval = store.getPendingApprovalQueue().find((a) => a.threadId === "t-cmd");
+  assert.equal(cmdApproval?.detailsLoaded, true);
+  assert.equal(cmdApproval?.prompt, "git push --force origin main");
+  assert.equal(cmdApproval?.dangerous, true);
+  assert.equal(cmdApproval?.dangerReason, "FORCE PUSH");
+  assert.equal(cmdApproval?.options?.length, 2);
+
+  // 2. Generic provider placeholder ("Ran command" with nativeItemRef) waits for full projection
+  //    for the command string while still exposing options
+  store.applyQuickRequestItem("t-ag", "runtime-request:req-ag-1", {
+    id: "turn-item:runtime-request:runtime-request%3Areq-ag-1",
+    type: "approval_request",
+    requestId: "runtime-request:req-ag-1",
+    requestKind: "command",
+    prompt: "Ran command",
+    nativeItemRef: { driver: "antigravity", nativeId: "call_123" },
+    options: [{ decision: "accept", label: "Allow once" }]
+  });
+  const agApproval = store.getPendingApprovalQueue().find((a) => a.threadId === "t-ag");
+  assert.equal(agApproval?.detailsLoaded, false);
+  assert.equal(agApproval?.prompt, undefined);
+  assert.equal(agApproval?.options?.length, 1);
+
+  // 3. Secret request hydrates completely from 5ms getTurnItem and skips full projection
+  store.applyQuickRequestItem("t-sec-fast", "turn-item:secret-request:sr-fast", {
+    id: "turn-item:secret-request:sr-fast",
+    type: "secret_request",
+    label: "NPM_TOKEN",
+    reason: "Publish release package",
+    delivery: "env",
+    secretStatus: "pending"
+  });
+  const secItem = store.getPendingQuestionQueue().find((q) => q.threadId === "t-sec-fast");
+  assert.equal(secItem?.inputKind, "secret");
+  assert.equal(secItem?.detailsLoaded, true);
+  assert.equal(secItem?.secretLabel, "NPM_TOKEN");
+  assert.equal(secItem?.secretDelivery, "env");
+  assert.ok(!store.getProjectionFetchTargets().some((t) => t.threadId === "t-sec-fast"));
+
+  // 4. If getTurnItem returns null for a secret_request, fallback enables full projection fetch
+  store.applyThreadUpdated(
+    makeThread({
+      id: "t-sec-fallback",
+      projectId: "p-1",
+      title: "Secret Fallback",
+      pendingRuntimeRequest: {
+        id: "turn-item:secret-request:sr-miss",
+        kind: "user_input",
+        createdAt: "2026-12-03T18:00:03Z"
+      }
+    }),
+    "active"
+  );
+  assert.ok(!store.getProjectionFetchTargets().some((t) => t.threadId === "t-sec-fallback"));
+  store.applyQuickRequestItem("t-sec-fallback", "turn-item:secret-request:sr-miss", null);
+  assert.ok(store.getProjectionFetchTargets().some((t) => t.threadId === "t-sec-fallback"));
+});
+
+test("stale in-flight projection and external request resolution never leave resolved requests in queue", () => {
+  const store = new T3Store();
+  const baseThread = makeThread({
+    id: "t-chain",
+    projectId: "p-1",
+    title: "Chained Approvals",
+    pendingRuntimeRequest: {
+      id: "req-1",
+      kind: "command",
+      createdAt: "2026-12-03T18:10:00Z"
+    }
+  });
+  store.applyShellSnapshot([{ id: "p-1", title: "app", workspaceRoot: "/tmp/app" }], [baseThread], false);
+  assert.deepEqual(store.getProjectionFetchTargets(), [{ threadId: "t-chain", requestId: "req-1" }]);
+
+  // Before req-1's projection returns, req-2 arrives on the same thread
+  store.applyThreadUpdated(
+    {
+      ...baseThread,
+      pendingRuntimeRequest: {
+        id: "req-2",
+        kind: "command",
+        createdAt: "2026-12-03T18:10:05Z"
+      }
+    },
+    "active"
+  );
+
+  // Stale projection for req-1 (captured while req-1 was STILL pending!) arrives late with fetchedRequestKey="req-1"
+  store.applyThreadProjection(
+    "t-chain",
+    {
+      runtimeRequests: [
+        {
+          id: "req-1",
+          nodeId: "n1",
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "live" },
+          createdAt: "2026-12-03T18:10:00Z"
+        }
+      ],
+      turnItems: [
+        {
+          id: "ti-1",
+          type: "approval_request",
+          requestId: "req-1",
+          requestKind: "command",
+          prompt: "stale command"
+        }
+      ]
+    },
+    "req-1"
+  );
+
+  // Stale req-1 MUST be discarded (no duplicate req-1!) and req-2 MUST remain queued & scheduled for fetch
+  const queueAfterStale = store.getPendingApprovalQueue();
+  assert.equal(queueAfterStale.length, 1);
+  assert.equal(queueAfterStale[0]?.requestId, "req-2");
+  assert.deepEqual(store.getProjectionFetchTargets(), [{ threadId: "t-chain", requestId: "req-2" }]);
+
+  // Fresh projection for req-2 + a simultaneous req-3 lands
+  store.applyThreadProjection(
+    "t-chain",
+    {
+      runtimeRequests: [
+        {
+          id: "req-2",
+          nodeId: "n2",
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "live" },
+          createdAt: "2026-12-03T18:10:05Z"
+        },
+        {
+          id: "req-3",
+          nodeId: "n3",
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "live" },
+          createdAt: "2026-12-03T18:10:06Z"
+        }
+      ],
+      turnItems: [
+        {
+          id: "ti-2",
+          type: "approval_request",
+          requestId: "req-2",
+          requestKind: "command",
+          prompt: "npm run build"
+        },
+        {
+          id: "ti-3",
+          type: "approval_request",
+          requestId: "req-3",
+          requestKind: "command",
+          prompt: "npm test"
+        }
+      ]
+    },
+    "req-2"
+  );
+  assert.deepEqual(
+    store.getPendingApprovalQueue().map((a) => a.requestId),
+    ["req-2", "req-3"]
+  );
+  assert.deepEqual(store.getProjectionFetchTargets(), []);
+
+  // If req-2 is resolved externally in T3 Code app (so thread now points at req-3),
+  // the cached projection MUST be invalidated so resolved req-2 never lingers at the head of the queue!
+  store.applyThreadUpdated(
+    {
+      ...baseThread,
+      pendingRuntimeRequest: {
+        id: "req-3",
+        kind: "command",
+        createdAt: "2026-12-03T18:10:06Z"
+      }
+    },
+    "active"
+  );
+  assert.deepEqual(
+    store.getPendingApprovalQueue().map((a) => a.requestId),
+    ["req-3"]
+  );
+  assert.deepEqual(store.getProjectionFetchTargets(), [{ threadId: "t-chain", requestId: "req-3" }]);
+
+  // And if req-3 resolves externally (pendingRuntimeRequest=null), a late in-flight projection
+  // for req-3 still marked "pending" MUST also be discarded!
+  store.applyThreadUpdated({ ...baseThread, pendingRuntimeRequest: null }, "active");
+  store.applyThreadProjection(
+    "t-chain",
+    {
+      runtimeRequests: [
+        {
+          id: "req-3",
+          nodeId: "n3",
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "live" },
+          createdAt: "2026-12-03T18:10:06Z"
+        }
+      ],
+      turnItems: []
+    },
+    "req-3"
+  );
+  assert.equal(store.getPendingApprovalQueue().length, 0);
+});
+
+test("optimistic approval suppresses zombie thread.updated echoes and restores on RPC failure", async () => {
+  const store = new T3Store();
+  const threadWithReq = makeThread({
+    id: "t-zombie",
+    projectId: "p-1",
+    title: "Zombie Guard",
+    pendingRuntimeRequest: {
+      id: "req-z1",
+      kind: "command",
+      createdAt: "2026-12-03T18:20:00Z"
+    }
+  });
+  store.applyShellSnapshot([{ id: "p-1", title: "app", workspaceRoot: "/tmp/app" }], [threadWithReq], false);
+  store.applyThreadProjection(
+    "t-zombie",
+    {
+      runtimeRequests: [
+        {
+          id: "req-z1",
+          nodeId: "n1",
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "live" },
+          createdAt: "2026-12-03T18:20:00Z"
+        }
+      ],
+      turnItems: [
+        {
+          id: "ti-z1",
+          type: "approval_request",
+          requestId: "req-z1",
+          requestKind: "command",
+          prompt: "echo ok"
+        }
+      ]
+    },
+    "req-z1"
+  );
+
+  assert.equal(store.openApprovalOverlay("t-zombie", 1), true);
+  let rejectRpc!: (err: Error) => void;
+  const cb: SurfaceDispatchCallbacks = {
+    approveRequest: () =>
+      new Promise<void>((_res, rej) => {
+        rejectRpc = rej;
+      }),
+    respondToUserInput: async () => {},
+    dismissUserInput: async () => {},
+    sendPrompt: async () => {},
+    snoozeThreadUntil: async () => {},
+    unsnoozeThread: async () => {},
+    settleToggle: async () => {},
+    pinToggle: async () => {},
+    markThreadUnread: async () => {},
+    interruptOrStop: async () => {},
+    createAndOpenThread: async () => {},
+    openThread: () => {},
+    openUrl: () => {},
+    resync: async () => {}
+  };
+
+  // Press APPROVE (col 1, row 0) — immediately resolved locally
+  const pendingPress = handleOverlayKeyPress(store, 1, 0, false, cb);
+  assert.equal(store.getOverlay().kind, "none");
+  assert.equal(store.getPendingApprovalQueue().length, 0);
+
+  // Stale thread.updated arrives while RPC is still in flight — MUST NOT resurrect req-z1 or trigger refetch
+  store.applyThreadUpdated(
+    { ...threadWithReq, updatedAt: "2026-12-03T18:20:01Z" },
+    "active"
+  );
+  assert.equal(store.getPendingApprovalQueue().length, 0);
+  assert.equal(store.getThreadById("t-zombie")?.pendingRuntimeRequest, null);
+  assert.deepEqual(store.getProjectionFetchTargets(), []);
+
+  // If the RPC rejects, unmarkRequestResolvedLocally immediately restores req-z1
+  rejectRpc(new Error("RPC timeout"));
+  await assert.rejects(pendingPress, /RPC timeout/);
+  assert.equal(store.getToast("approve")?.label, "FAILED");
+  assert.equal(store.getPendingApprovalQueue().length, 1);
+  assert.equal(store.getPendingApprovalQueue()[0]?.requestId, "req-z1");
+  assert.deepEqual(store.getProjectionFetchTargets(), [{ threadId: "t-zombie", requestId: "req-z1" }]);
+});
+
+test("large 700-thread fleet caches filtered views and avoids busting approval queue on unrelated updates", () => {
+  const store = new T3Store();
+  const threads: ThreadShell[] = [];
+  for (let i = 0; i < 700; i += 1) {
+    threads.push(
+      makeThread({
+        id: `t-bg-${i}`,
+        projectId: "p-1",
+        title: `Background Thread ${i}`,
+        status: i < 5 ? "running" : "completed",
+        activeRunId: i < 5 ? `run-${i}` : null,
+        updatedAt: new Date(Date.parse("2026-12-03T12:00:00Z") + i * 1000).toISOString()
+      })
+    );
+  }
+  threads.push(
+    makeThread({
+      id: "t-pending-1",
+      projectId: "p-1",
+      title: "Approval Needed",
+      pendingRuntimeRequest: {
+        id: "req-big-1",
+        kind: "command",
+        createdAt: "2026-12-03T18:30:00Z"
+      }
+    })
+  );
+  store.applyShellSnapshot([{ id: "p-1", title: "fleet", workspaceRoot: "/tmp/fleet" }], threads, false);
+
+  const initialQueue = store.getPendingApprovalQueue();
+  assert.equal(initialQueue.length, 1);
+  const initialFiltered = store.getFilteredThreads("active");
+  const initialStats = store.getFleetStats();
+  assert.strictEqual(store.getFilteredThreads("active"), initialFiltered, "filtered threads cached");
+  assert.strictEqual(store.getFleetStats(), initialStats, "fleet stats cached");
+
+  // Unrelated background thread update invalidates thread list cache, keeps approval queue cache intact,
+  // and emits with "background" priority (while approval arrivals emit "immediate")
+  const priorities: string[] = [];
+  const unsub = store.subscribe((p) => priorities.push(p));
+  store.applyThreadUpdated(
+    { ...threads[0]!, updatedAt: "2026-12-03T18:35:00Z" },
+    "active"
+  );
+  assert.strictEqual(
+    store.getPendingApprovalQueue(),
+    initialQueue,
+    "unrelated thread update preserves approvalQueueCache"
+  );
+  assert.notStrictEqual(
+    store.getFilteredThreads("active"),
+    initialFiltered,
+    "thread update invalidates filtered threads cache"
+  );
+  assert.deepEqual(priorities, ["background"]);
+
+  store.applyThreadUpdated(
+    {
+      ...threads[1]!,
+      pendingRuntimeRequest: {
+        id: "req-big-2",
+        kind: "command",
+        createdAt: "2026-12-03T18:36:00Z"
+      }
+    },
+    "active"
+  );
+  assert.deepEqual(priorities, ["background", "immediate"]);
+  unsub();
 });
