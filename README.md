@@ -3,7 +3,7 @@
 **Real-time [T3 Code](https://github.com/pingdotgg/t3code) mission control for Elgato Stream Deck.**
 
 [![CI](https://github.com/charlesbine/t3-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/charlesbine/t3-deck/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.3.0-38BDF8.svg)](#whats-new-in-v13--voice-stt-redesigned-approval-strip-secret-prompts--instant-input)
+[![Version](https://img.shields.io/badge/version-1.3.1-38BDF8.svg)](#whats-new-in-v13--voice-stt-redesigned-approval-strip-secret-prompts--instant-input)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Elgato Stream Deck](https://img.shields.io/badge/hardware-Plus%20%7C%20Plus%20XL%20%7C%20MK.2%20%7C%20XL%20%7C%20Neo%20%7C%20Mini-111827.svg)](#supported-elgato-devices)
 
