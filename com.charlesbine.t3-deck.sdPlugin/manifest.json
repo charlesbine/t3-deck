@@ -293,7 +293,6 @@
   "Icon": "imgs/plugin",
   "Name": "T3 Deck",
   "Nodejs": {
-    "Debug": "enabled",
     "Version": "24"
   },
   "OS": [
@@ -344,6 +343,8 @@
   "Software": {
     "MinimumVersion": "7.1"
   },
+  "SupportURL": "https://github.com/charlesbine/t3-deck/issues",
+  "URL": "https://github.com/charlesbine/t3-deck",
   "UUID": "com.charlesbine.t3-deck",
   "Version": "1.3.0.0"
 }

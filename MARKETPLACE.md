@@ -22,8 +22,9 @@ Elgato's Marketplace review verifies every item below:
 - [x] **Immutable plugin bundle:** T3 Deck never writes inside `com.charlesbine.t3-deck.sdPlugin/` at runtime — its scoped session token lives in `~/.config/t3-deck/session.json` (`0600`) and logs go through `@elgato/streamdeck`'s logger.
 - [x] **No runtime `manifest.json` reads:** Plugin code never reads `manifest.json` from disk.
 - [x] **All bundled profiles validated:** 6 device profiles (`Stream Deck+`, `+ XL`, `MK.2`, `XL`, `Neo`, `Mini`) validated cleanly by `streamdeck validate`.
-- [ ] **Public Support / Repository URL:** Once `https://github.com/charlesbine/t3-deck` is made **public**, add `"URL": "https://github.com/charlesbine/t3-deck"` back to `com.charlesbine.t3-deck.sdPlugin/manifest.json` (private repos return HTTP 404 during `streamdeck validate`).
-- [ ] **OS Declaration:** Currently `manifest.json` declares macOS (`MinimumVersion: "13"`). That's completely fine for Marketplace — Elgato tags the listing as **macOS** automatically. *(If you later add Windows support, replace `/usr/bin/open` in `src/plugin.ts` with `cmd /c start` / `shell` fallback and add `"Platform": "windows"` to `manifest.json`.)*
+- [x] **Public Support / Repository URL:** `URL` (`https://github.com/charlesbine/t3-deck`) and `SupportURL` (`https://github.com/charlesbine/t3-deck/issues`) are declared in `com.charlesbine.t3-deck.sdPlugin/manifest.json` and pass `streamdeck validate`.
+- [x] **Production `Nodejs` manifest:** `Debug` is omitted from `manifest.json` so end-user installs do not open a Node inspector port.
+- [x] **OS Declaration:** `manifest.json` declares macOS (`MinimumVersion: "13"`). Elgato tags the listing as **macOS** automatically. *(If you later add Windows support, replace `/usr/bin/open` in `src/plugin.ts` with `cmd /c start` / `shell` fallback and add `"Platform": "windows"` to `manifest.json`.)*
 - [ ] **Verify on fresh install:** Double-click the built `com.charlesbine.t3-deck.streamDeckPlugin` after running `streamdeck unlink com.charlesbine.t3-deck` to confirm clean install + profile import before uploading.
 
 ---
@@ -66,4 +67,4 @@ All required Elgato Marketplace dimensions are already generated in `marketing/m
 2. Upload the `.streamDeckPlugin` archive, `288×288` App Icon, `1920×960` Thumbnail, and Gallery images.
 3. Add **Reviewer Testing Notes** explaining that T3 Deck connects to a local [T3 Code](https://github.com/pingdotgg/t3code) instance (link to T3 Code download/repo so Elgato QA can test live connection + offline reconnect state).
 4. Submit for review (Elgato allows up to 3 concurrent pending submissions; typical review feedback arrives in Maker Console and by email).
-5. For future releases, bump `package.json` (`1.2.0` → `1.3.0`) and `manifest.json` (`1.2.0.0` → `1.3.0.0`), run `npm run pack`, and upload the new build as a new version in Maker Console.
+5. For future releases, bump `package.json` (`1.3.0` → `1.4.0`) and `manifest.json` (`1.3.0.0` → `1.4.0.0`), run `npm run pack`, and upload the new build as a new version in Maker Console.

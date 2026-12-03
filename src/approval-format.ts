@@ -86,7 +86,7 @@ function computeNearbyRelative(
 
 /**
  * Compacts an absolute or relative file path relative to the thread's worktree or project root.
- * Sibling/nearby repos within 2 levels (e.g. `../persona/mcp_servers/airlock_bridge.py` from `ha`)
+ * Sibling/nearby repos within 2 levels (e.g. `../tools/mcp_servers/bridge.py` from `app`)
  * are kept relative with `outsideWorkspace: true` so out-of-root edits are immediately obvious.
  */
 export function compactApprovalPath(

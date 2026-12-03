@@ -3,7 +3,7 @@
 **Real-time [T3 Code](https://github.com/pingdotgg/t3code) mission control for Elgato Stream Deck.**
 
 [![CI](https://github.com/charlesbine/t3-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/charlesbine/t3-deck/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.3.0-38BDF8.svg)](#whats-new-in-v13--native-t3-voice-stt--dial-1-snap-back)
+[![Version](https://img.shields.io/badge/version-1.3.0-38BDF8.svg)](#whats-new-in-v13--voice-stt-redesigned-approval-strip-secret-prompts--instant-input)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Elgato Stream Deck](https://img.shields.io/badge/hardware-Plus%20%7C%20Plus%20XL%20%7C%20MK.2%20%7C%20XL%20%7C%20Neo%20%7C%20Mini-111827.svg)](#supported-elgato-devices)
 
@@ -23,7 +23,7 @@ Hold any contextual key — or tap **`APPROVE?`** when agents are waiting — an
 
 ---
 
-## What's New in v1.3 — Native T3 Voice STT & Dial 1 Snap-Back
+## What's New in v1.3 — Voice STT, Redesigned Approval Strip, Secret Prompts & Instant Input
 
 - **Built-In T3 Code Voice STT (`Voice Prompt (STT)` & Quick Prompts → `VOICE`):**
   - Streams 16 kHz Float32 mic audio directly into T3 Code's own built-in **`WS /ws/voice`** streaming engine (with automatic fallback to `POST /api/voice/transcribe` and T3's configured cloud speech providers, plus optional `/api/voice/post-process` cleanup) — no extra apps, no extra API keys, and works even when T3 Code isn't the focused window.
@@ -31,6 +31,15 @@ Hold any contextual key — or tap **`APPROVE?`** when agents are waiting — an
   - **`DRAFT → SEND` Overlay (or Walkie-Talkie Auto-Send):** Stop talking to review your full transcript right on the deck with **`SEND` / `STEER`**, **`QUEUE`**, **`APPEND`**, **`RE-RECORD`**, and **`CANCEL`** — or toggle **Auto-Send** in Property Inspector for instant hands-free dispatch.
   - **1-Tap T3 Model Install:** If T3's local Parakeet/Whisper model hasn't been downloaded yet, T3 Deck offers a 1-tap **`DOWNLOAD`** button that installs it directly in T3 Code and begins recording when ready.
   - **Tap-to-Toggle + Instant Hold-to-Talk:** Standalone **`Voice Prompt (STT)`** action works on both Keys and Dials (tap toggles recording, hold ≥450ms works as instant Push-to-Talk), and **`VOICE`** is also built right into the **Quick Prompts** drawer (hold **`CONTINUE`**) for zero-reconfig access on existing profiles.
+- **Redesigned Approval Touch Strip & Keypad `FILES` Cards:**
+  - **Shell commands:** 4 lines of `Menlo` monospace with operator-aware wrapping (`&&`, `||`, `|`, `;`, spaces, paths) and a dedicated justification footer; Dial 2 scrolls long commands while Dial 1 steps the queue.
+  - **File edits:** Worktree/workspace-relative path compaction (`OUTSIDE ROOT` badge for out-of-repo paths), hydrated single-file unified diff previews with color-coded `+N -M` stats, single-column lists with `old → new` renames (2–4 files), and a 2-column grid (8 files at once) for larger patches. Keypad-only decks render compacted `FILES` cards with `A`/`M`/`D`/`R` badges.
+  - **Safe page swipes:** Swiping Stream Deck pages mid-overlay cleanly detaches/restores overlay state without corrupting adjacent pages.
+- **Secret Input Prompts & Consistent `BACK` Placement:**
+  - T3 Code `request_secret` prompts render a dedicated amber padlock **`SECRET REQ`** base key and **`SECRET INPUT`** panoramic view showing the secret label, delivery mode (`SECRET · FILE`), reason, and a 1-tap **`OPEN IN T3`** jump (key or touch strip).
+  - Question & secret overlays always place **`BACK`** on the exact physical key that opened them (`originSlot`) and omit empty placeholder keys.
+- **Snappy Hardware Response & 42% Smaller SVG Payloads:**
+  - Instant `keyDown` / `dialDown` dispatch for all non-hold actions (including approval confirmation on 8+ key decks), optimistic UI updates before RPC ack, leading-edge 0ms render scheduling, per-action SVG deduplication, and viewport-split panoramic rendering.
 - **Dial 1 Peeking + Hold-to-Return & Smart 20s Idle Snap-Back:**
   - Scrubbing Dial 1 away from your active T3 Code thread shows an amber **`PEEKING`** pill and **`OPEN · HOLD: LIVE`** footer hint.
   - **Press & hold Dial 1** to immediately jump back to your current live thread, or leave it idle for **20 seconds** to automatically snap back (paused whenever any overlay is open).
@@ -240,7 +249,7 @@ Click these keys in the Elgato Stream Deck app to customize them:
 ```sh
 npm run dev        # Rollup watch build -> com.charlesbine.t3-deck.sdPlugin/bin/plugin.js
 npm run typecheck  # Strict TypeScript check (tsc --noEmit)
-npm test           # 21 unit tests (store, overlays, outbound RPC wire payloads, XML/SVG safety)
+npm test           # 37 unit tests (store, overlays, diff/secret formatting, RPC wire payloads, SVG safety)
 npm run e2e        # Live E2E test against your local T3 Code server (creates & cleans up a disposable thread)
 npm run smoke      # Quick live WebSocket bootstrap smoke check
 npm run pack       # Build + bundled profile + Elgato CLI validate (0 warnings) + .streamDeckPlugin archive
@@ -259,10 +268,3 @@ See [MARKETPLACE.md](MARKETPLACE.md) for the complete Maker Console submission c
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
-
-### Inspecting command & file-edit approvals
-
-On Stream Deck+, the panoramic approval touch strip adapts cleanly to each request type:
-
-- **Shell commands:** Renders 4 lines of `Menlo` monospace with operator-aware wrapping (`&&`, `||`, `|`, `;`, spaces, paths) and displays the justification separately in the footer. Turn Dial 2 to scroll long commands; Dial 1 moves between queued requests.
-- **File edits:** Compacts paths relative to the thread's worktree or project root (flagging out-of-root edits with an `OUTSIDE ROOT` badge), shows color-coded `+N -M` diff stats and scrollable unified diff previews for single-file edits, displays 2–4 files in a balanced single-column list (with `old → new` renames), and switches to a dense 2-column grid (8 files visible at once) for larger multi-file patches. Keypad-only decks show compacted `FILES` cards with `A`/`M`/`D`/`R` operation markers. Use **Open in T3** for additional context.

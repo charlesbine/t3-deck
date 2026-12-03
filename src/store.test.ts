@@ -1553,7 +1553,7 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
   store.setConnection("connected");
   const thread = makeThread({
     id: "t-hydrate",
-    projectId: "p-ha",
+    projectId: "p-app",
     title: "Update bridge config",
     branch: "feat/bridge",
     pendingRuntimeRequest: {
@@ -1563,7 +1563,7 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
     }
   });
   store.applyShellSnapshot(
-    [{ id: "p-ha", title: "ha", workspaceRoot: "/Users/charles/prog/ha" }],
+    [{ id: "p-app", title: "app", workspaceRoot: "/Users/dev/projects/app" }],
     [thread],
     false
   );
@@ -1585,8 +1585,8 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
         type: "file_change",
         providerTurnId: "turn-1",
         nativeItemRef: { driver: "claude", nativeId: "tool-1" },
-        fileName: "/Users/charles/prog/ha/src/bridge.py",
-        changes: [{ operation: "edit", path: "/Users/charles/prog/ha/src/bridge.py" }]
+        fileName: "/Users/dev/projects/app/src/bridge.py",
+        changes: [{ operation: "edit", path: "/Users/dev/projects/app/src/bridge.py" }]
       },
       {
         id: "appr-1",
@@ -1604,7 +1604,7 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
   const before = store.getPendingApprovalQueue()[0]!;
   assert.equal(before.reason, undefined);
   assert.equal(before.detailItemId, "fc-item-1");
-  assert.equal(before.workspaceRoot, "/Users/charles/prog/ha");
+  assert.equal(before.workspaceRoot, "/Users/dev/projects/app");
   assert.deepEqual(store.getTurnItemsNeedingDetailFetch(), [
     { threadId: "t-hydrate", itemId: "fc-item-1" }
   ]);
@@ -1613,7 +1613,7 @@ test("store hydrates withheld file-change diffs via getTurnItem, filters boilerp
   store.applyTurnItemDetail("t-hydrate", {
     id: "fc-item-1",
     type: "file_change",
-    fileName: "/Users/charles/prog/ha/src/bridge.py",
+    fileName: "/Users/dev/projects/app/src/bridge.py",
     oldStr: "timeout = 5\nretries = 1\n",
     newStr: "timeout = 15\nretries = 3\nbackoff = 0.5\nmax_wait = 30\nlog_level = 'info'\n"
   });
@@ -1749,12 +1749,12 @@ test("approvals update UI optimistically before RPC resolves and fire immediatel
 test("secret_request projection hydrates without hanging, places BACK on originSlot, and opens T3 on key or strip tap", async () => {
   const store = new T3Store();
   store.applyShellSnapshot(
-    [{ id: "p-homelab", title: "homelab", workspaceRoot: "/Users/charlesbine/lab" }],
+    [{ id: "p-infra", title: "infra", workspaceRoot: "/tmp/infra" }],
     [
       makeThread({
         id: "t-sec",
-        projectId: "p-homelab",
-        title: "Automated Hestia Backups & Fleet Storage Map",
+        projectId: "p-infra",
+        title: "Nightly Backup Sync & Storage Audit",
         status: "waiting_input",
         pendingRuntimeRequest: {
           id: "turn-item:secret-request:sr-1",
@@ -1788,9 +1788,9 @@ test("secret_request projection hydrates without hanging, places BACK on originS
       {
         id: "turn-item:secret-request:sr-1",
         type: "secret_request",
-        title: "Ceres sudo password (charles)",
-        label: "Ceres sudo password (charles)",
-        reason: "Read Hyper Backup task status on Ceres; the earlier one-use secret file has expired.",
+        title: "Remote host sudo password",
+        label: "Remote host sudo password",
+        reason: "Read backup task status on remote host; the earlier one-use secret file has expired.",
         delivery: "file",
         secretStatus: "pending"
       }
@@ -1801,9 +1801,9 @@ test("secret_request projection hydrates without hanging, places BACK on originS
   assert.equal(hydrated.length, 1);
   assert.equal(hydrated[0]!.inputKind, "secret");
   assert.equal(hydrated[0]!.detailsLoaded, true);
-  assert.equal(hydrated[0]!.secretLabel, "Ceres sudo password (charles)");
+  assert.equal(hydrated[0]!.secretLabel, "Remote host sudo password");
   assert.equal(hydrated[0]!.secretDelivery, "file");
-  assert.ok(hydrated[0]!.secretReason?.includes("Hyper Backup"));
+  assert.ok(hydrated[0]!.secretReason?.includes("backup task status"));
 
   const opened: string[] = [];
   const cb: SurfaceDispatchCallbacks = {
@@ -1837,7 +1837,7 @@ test("secret_request projection hydrates without hanging, places BACK on originS
   const d0 = renderOverlayDialSvg(store, 0) ?? "";
   const d1 = renderOverlayDialSvg(store, 1) ?? "";
   assert.ok(d0.includes("SECRET INPUT"));
-  assert.ok(d1.includes("Ceres sudo password (charles)"));
+  assert.ok(d1.includes("Remote host sudo password"));
   assert.ok(d1.includes("SECRET · FILE"));
   assert.ok(!d0.includes("Loading question"));
   assert.ok(!d1.includes("Loading question"));

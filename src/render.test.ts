@@ -107,45 +107,45 @@ test("SVG renderers emit valid escaped SVG for keys and dials", () => {
 
 test("compactApprovalPath strips worktree/workspace roots, detects siblings, and avoids partial prefix bugs", () => {
   const opts = {
-    worktreePath: "/Users/charles/prog/ha/.worktrees/feat",
-    workspaceRoot: "/Users/charles/prog/ha",
-    homeDir: "/Users/charles"
+    worktreePath: "/Users/dev/projects/app/.worktrees/feat",
+    workspaceRoot: "/Users/dev/projects/app",
+    homeDir: "/Users/dev"
   };
 
-  const inWorktree = compactApprovalPath("/Users/charles/prog/ha/.worktrees/feat/src/bridge.py", opts);
+  const inWorktree = compactApprovalPath("/Users/dev/projects/app/.worktrees/feat/src/bridge.py", opts);
   assert.equal(inWorktree.display, "src/bridge.py");
   assert.equal(inWorktree.dir, "src/");
   assert.equal(inWorktree.base, "bridge.py");
   assert.equal(inWorktree.outsideWorkspace, false);
 
-  const inRoot = compactApprovalPath("/Users/charles/prog/ha/config/automations.yaml", {
-    workspaceRoot: "/Users/charles/prog/ha",
-    homeDir: "/Users/charles"
+  const inRoot = compactApprovalPath("/Users/dev/projects/app/config/automations.yaml", {
+    workspaceRoot: "/Users/dev/projects/app",
+    homeDir: "/Users/dev"
   });
   assert.equal(inRoot.display, "config/automations.yaml");
   assert.equal(inRoot.outsideWorkspace, false);
 
-  const sibling = compactApprovalPath("/Users/charles/prog/persona/mcp_servers/airlock_bridge.py", {
-    workspaceRoot: "/Users/charles/prog/ha",
-    homeDir: "/Users/charles"
+  const sibling = compactApprovalPath("/Users/dev/projects/tools/mcp_servers/bridge.py", {
+    workspaceRoot: "/Users/dev/projects/app",
+    homeDir: "/Users/dev"
   });
-  assert.equal(sibling.display, "../persona/mcp_servers/airlock_bridge.py");
-  assert.equal(sibling.dir, "../persona/mcp_servers/");
-  assert.equal(sibling.base, "airlock_bridge.py");
+  assert.equal(sibling.display, "../tools/mcp_servers/bridge.py");
+  assert.equal(sibling.dir, "../tools/mcp_servers/");
+  assert.equal(sibling.base, "bridge.py");
   assert.equal(sibling.outsideWorkspace, true);
 
-  // Partial directory name prefix (/ha vs /ha-tools) must NOT be treated as inside /ha
-  const partialPrefix = compactApprovalPath("/Users/charles/prog/ha-tools/cli.ts", {
-    workspaceRoot: "/Users/charles/prog/ha",
-    homeDir: "/Users/charles"
+  // Partial directory name prefix (/app vs /app-tools) must NOT be treated as inside /app
+  const partialPrefix = compactApprovalPath("/Users/dev/projects/app-tools/cli.ts", {
+    workspaceRoot: "/Users/dev/projects/app",
+    homeDir: "/Users/dev"
   });
-  assert.equal(partialPrefix.display, "../ha-tools/cli.ts");
+  assert.equal(partialPrefix.display, "../app-tools/cli.ts");
   assert.equal(partialPrefix.outsideWorkspace, true);
 
   // Farther than 2 levels up inside $HOME falls back to ~/...
-  const farInHome = compactApprovalPath("/Users/charles/Desktop/notes.md", {
-    workspaceRoot: "/Users/charles/Documents/prog/work/ha",
-    homeDir: "/Users/charles"
+  const farInHome = compactApprovalPath("/Users/dev/Desktop/notes.md", {
+    workspaceRoot: "/Users/dev/Documents/projects/work/app",
+    homeDir: "/Users/dev"
   });
   assert.equal(farInHome.display, "~/Desktop/notes.md");
   assert.equal(farInHome.outsideWorkspace, true);
@@ -163,7 +163,7 @@ test("fitPathToBudget and formatEntryPathForWidth elide middle dirs and simplify
       oldPath: "/repo/src/old.ts",
       path: "/repo/src/new.ts"
     },
-    { workspaceRoot: "/repo", homeDir: "/Users/charles" },
+    { workspaceRoot: "/repo", homeDir: "/Users/dev" },
     40
   );
   assert.equal(sameDirRename.dir, "src/");
@@ -239,7 +239,7 @@ diff --git a/src/b.ts b/src/b.ts
 
 test("wrapShellCommand breaks cleanly on operators, spaces, and path/flag delimiters", () => {
   const cmd =
-    "$ npm run typecheck:strict && npm run test:unit -- --reporter=spec | tee /Users/charles/Documents/prog/t3-stream-deck/out.log";
+    "$ npm run typecheck:strict && npm run test:unit -- --reporter=spec | tee /Users/dev/projects/t3-deck/out.log";
   const lines = wrapShellCommand(cmd, 48);
   assert.ok(lines.length >= 3);
   for (const line of lines) {
@@ -248,7 +248,7 @@ test("wrapShellCommand breaks cleanly on operators, spaces, and path/flag delimi
   assert.ok(lines.some((l) => l.startsWith("&& ") || l.startsWith("| ")));
 
   const longUrl = wrapShellCommand(
-    "curl https://example.com/api/v2/projects/t3-stream-deck/deployments/latest?include=logs,metrics",
+    "curl https://example.com/api/v2/projects/t3-deck/deployments/latest?include=logs,metrics",
     36
   );
   assert.ok(longUrl.length >= 3);
@@ -261,9 +261,9 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
     requestId: "r-1",
     requestKind: "file-change",
     createdAt: "2026-12-01T14:00:00Z",
-    threadTitle: "Bridge Airlock MCP tools",
-    projectName: "ha",
-    workspaceRoot: "/Users/charles/prog/ha",
+    threadTitle: "Bridge MCP tools",
+    projectName: "app",
+    workspaceRoot: "/Users/dev/projects/app",
     branch: "feat/bridge",
     responseCapability: "live",
     dangerous: false,
@@ -274,14 +274,14 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
   const singleNoDiff = renderApprovalPanoramicFrame(
     {
       ...baseApproval,
-      files: [{ op: "edit", path: "/Users/charles/prog/persona/mcp_servers/airlock_bridge.py" }]
+      files: [{ op: "edit", path: "/Users/dev/projects/tools/mcp_servers/bridge.py" }]
     },
     0,
     1
   );
   const svg1 = renderFullPanoramicSvg(singleNoDiff);
-  assert.ok(svg1.includes("airlock_bridge.py"));
-  assert.ok(svg1.includes("persona/mcp_servers/"));
+  assert.ok(svg1.includes("bridge.py"));
+  assert.ok(svg1.includes("tools/mcp_servers/"));
   assert.ok(svg1.includes("OUTSIDE ROOT"));
   assert.ok(!svg1.includes("Changed files"));
 
@@ -292,7 +292,7 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
   const singleWithDiff = renderApprovalPanoramicFrame(
     {
       ...baseApproval,
-      files: [{ op: "update", path: "/Users/charles/prog/ha/src/store.ts", additions: 4, deletions: 1 }],
+      files: [{ op: "update", path: "/Users/dev/projects/app/src/store.ts", additions: 4, deletions: 1 }],
       diffAdditions: 4,
       diffDeletions: 1,
       diffPreviewLines: diff.previewLines
@@ -312,15 +312,15 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
     {
       ...baseApproval,
       files: [
-        { op: "add", path: "/Users/charles/prog/ha/src/a.ts", additions: 20, deletions: 0 },
+        { op: "add", path: "/Users/dev/projects/app/src/a.ts", additions: 20, deletions: 0 },
         {
           op: "rename",
-          oldPath: "/Users/charles/prog/ha/src/old.ts",
-          path: "/Users/charles/prog/ha/src/new.ts",
+          oldPath: "/Users/dev/projects/app/src/old.ts",
+          path: "/Users/dev/projects/app/src/new.ts",
           additions: 5,
           deletions: 2
         },
-        { op: "delete", path: "/Users/charles/prog/ha/src/gone.ts", additions: 0, deletions: 12 }
+        { op: "delete", path: "/Users/dev/projects/app/src/gone.ts", additions: 0, deletions: 12 }
       ],
       diffAdditions: 25,
       diffDeletions: 14
@@ -338,7 +338,7 @@ test("renderApprovalPanoramicFrame renders adaptive layouts for single file, dif
     ...baseApproval,
     files: Array.from({ length: 10 }, (_, i) => ({
       op: i % 2 === 0 ? ("update" as const) : ("add" as const),
-      path: `/Users/charles/prog/ha/src/mod-${i}.ts`
+      path: `/Users/dev/projects/app/src/mod-${i}.ts`
     })),
     filesOverflowCount: 3
   };
@@ -387,11 +387,11 @@ test("renderQuestionPanoramicFrame and renderApproveKey render secret inputs and
     threadId: "t-sec",
     requestId: "turn-item:secret-request:sec-42",
     createdAt: "2026-12-02T16:51:04Z",
-    threadTitle: "Automated Hestia Backups & Fleet Storage Map",
-    projectName: "homelab",
+    threadTitle: "Nightly Backup Sync & Storage Audit",
+    projectName: "infra",
     inputKind: "secret",
-    secretLabel: "Ceres sudo password (charles)",
-    secretReason: "Read Hyper Backup task status on Ceres; the earlier one-use secret file has expired.",
+    secretLabel: "Remote host sudo password",
+    secretReason: "Read backup task status on remote host; the earlier one-use secret file has expired.",
     secretDelivery: "file",
     questions: [],
     dismissible: false,
@@ -401,7 +401,7 @@ test("renderQuestionPanoramicFrame and renderApproveKey render secret inputs and
   const secretSvg = renderFullPanoramicSvg(secretFrame);
   assert.ok(secretFrame.leftInner?.includes("SECRET INPUT"));
   assert.ok(secretFrame.rightInner?.includes("SECRET · FILE"));
-  assert.ok(secretSvg.includes("Ceres sudo password (charles)"));
+  assert.ok(secretSvg.includes("Remote host sudo password"));
   assert.ok(secretSvg.includes("OPEN IN T3"));
   assert.ok(!secretSvg.includes("Loading question"));
   assert.ok(!/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/.test(secretSvg));
